@@ -10,7 +10,6 @@ import storage.answers
 import storage.details.{Content}
 import storage.lease.{LeaseState}
 import time
-import xml
 
 // A copy that Azure makes meanwhile.
 type Copy {
@@ -68,10 +67,60 @@ type Properties {
   sealed: Bool = false
   sequence: Int = 0
   metadata: Map[String, String] = {}
+
+  // For this package: one of the <Properties> of a list, by its name there.
+  var fn take(self, name: String, text: String) {
+    if text == "" {
+      return
+    }
+    match name {
+      "Content-Length" -> self.size = answers.number(text)
+      "Etag" -> self.etag = text
+      "Last-Modified" -> self.modified = dates.read(text)
+      "Creation-Time" -> self.created = dates.read(text)
+      "BlobType" -> self.kind = kind(text)
+      "Content-Type" -> self.content.type = text
+      "Content-Encoding" -> self.content.encoding = text
+      "Content-Language" -> self.content.language = text
+      "Content-Disposition" -> self.content.disposition = text
+      "Cache-Control" -> self.content.cache = text
+      "Content-MD5" -> self.content.md5 = text
+      "AccessTier" -> {
+        self.tier = tier(text)
+        self.tier_text = text
+      }
+      "ArchiveStatus" -> self.archive_state = text
+      "LeaseState" -> self.lease = state(text)
+      "CopyId" -> self.copy.id = text
+      "CopyStatus" -> self.copy.state = text
+      "CopyProgress" -> {
+        let c = copy("", "", text, "", "")
+        self.copy.done = c.done
+        self.copy.total = c.total
+      }
+      "CopyStatusDescription" -> self.copy.reason = text
+      "CopySource" -> self.copy.source = text.split("?")[0]
+      "ImmutabilityPolicyUntilDate" -> self.keep_until = dates.read(text)
+      "ImmutabilityPolicyMode" -> self.keep_mode = text
+      "LegalHold" -> self.legal_hold = answers.is_true(text)
+      "TagCount" -> self.tag_count = answers.number(text)
+      "EncryptionScope" -> self.encryption_scope = text
+      "CustomerProvidedKeySha256" -> self.key_print = text
+      "LastAccessTime" -> self.last_read = dates.read(text)
+      "Expiry-Time" -> self.expires = dates.read(text)
+      "Sealed" -> self.sealed = answers.is_true(text)
+      "x-ms-blob-sequence-number" -> self.sequence = answers.number(text)
+      _ -> {}
+    }
+  }
 }
 
 private fn state(text: String) -> LeaseState {
   LeaseState.from(text) catch _ { lease.Available }
+}
+
+private fn kind(text: String) -> BlobKind {
+  BlobKind.from(text) catch _ { choices.BlockBlob }
 }
 
 private fn tier(text: String) -> Tier? {
@@ -98,7 +147,7 @@ fn of(r: http.Response) -> Properties {
     h("etag"),
     answers.date(r, "last-modified"),
     answers.date(r, "x-ms-creation-time"),
-    BlobKind.from(h("x-ms-blob-type")) catch _ { choices.BlockBlob },
+    kind(h("x-ms-blob-type")),
     Content(r.content_type, h("content-encoding"), h("content-language"), h("content-disposition"), h("cache-control"), whole_md5(r)),
     tier(h("x-ms-access-tier")),
     h("x-ms-access-tier"),
@@ -126,36 +175,4 @@ fn of(r: http.Response) -> Properties {
 private fn whole_md5(r: http.Response) -> String {
   let kept = answers.header(r, "x-ms-blob-content-md5")
   kept == "" and r.code != 206 ? answers.header(r, "content-md5") : kept
-}
-
-// From the <Blob> of a list.
-fn in_list(blob: xml.Element) -> Properties {
-  let p = blob.child("Properties") ?? xml.element("Properties")
-  let v = fn(name: String) => p.value(name) ?? ""
-  Properties(
-    answers.number(v("Content-Length")),
-    v("Etag"),
-    dates.read(v("Last-Modified")),
-    dates.read(v("Creation-Time")),
-    BlobKind.from(v("BlobType")) catch _ { choices.BlockBlob },
-    Content(v("Content-Type"), v("Content-Encoding"), v("Content-Language"), v("Content-Disposition"), v("Cache-Control"), v("Content-MD5")),
-    tier(v("AccessTier")),
-    v("AccessTier"),
-    archive_state: v("ArchiveStatus"),
-    lease: state(v("LeaseState")),
-    copy: copy(v("CopyId"), v("CopyStatus"), v("CopyProgress"), v("CopyStatusDescription"), v("CopySource")),
-    keep_until: dates.read(v("ImmutabilityPolicyUntilDate")),
-    keep_mode: v("ImmutabilityPolicyMode"),
-    legal_hold: answers.is_true(v("LegalHold")),
-    tag_count: answers.number(v("TagCount")),
-    version: blob.value("VersionId") ?? "",
-    is_current: answers.is_true(blob.value("IsCurrentVersion") ?? ""),
-    encryption_scope: v("EncryptionScope"),
-    key_print: v("CustomerProvidedKeySha256"),
-    last_read: dates.read(v("LastAccessTime")),
-    expires: dates.read(v("Expiry-Time")),
-    sealed: answers.is_true(v("Sealed")),
-    sequence: answers.number(v("x-ms-blob-sequence-number")),
-    metadata: details.metadata_in(blob.child("Metadata"))
-  )
 }

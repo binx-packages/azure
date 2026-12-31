@@ -26,8 +26,12 @@ type Reader {
   private at: Int = 0
   private over: Bool = false
 
-  // For pieces of any size: what came and wasn't given yet.
-  private waiting: List[Byte] = []
+  // For pieces of any size: those that came and weren't given yet, from `first` on, how
+  // much that is, and whether it was all.
+  private waiting: List[Bytes] = []
+  private first: Int = 0
+  private have: Int = 0
+  private ended: Bool = false
 
   // The next `size` bytes, fewer only at the end.
   var fn next(self, size: Int) -> Bytes! {
@@ -37,25 +41,55 @@ type Reader {
       OpenFile(path, file) -> out = self.of_file(path, file, size)?
       OpenPieces(next) -> {
         // One byte more than wanted says whether this is the end.
-        while not self.over and self.waiting.len() <= size {
+        while not self.ended and self.have <= size {
           match next()? {
-            some(more) -> self.waiting.append(more)
-            none -> self.over = true
+            some(more) -> {
+              self.waiting.push(more)
+              self.have += more.len()
+            }
+            none -> self.ended = true
           }
         }
-        let cut = size < self.waiting.len() ? size : self.waiting.len()
-        let all = self.waiting.to_bytes()
-        out = all.slice(0, cut)
-        self.waiting = []
-        self.waiting.append(all.slice(cut, all.len()))
-        self.over = self.over and cut == all.len()
+        out = self.taken(size < self.have ? size : self.have)
         self.at += out.len()
+        self.over = self.ended and self.have == 0
         return out
       }
     }
     self.at += out.len()
     self.over = self.at == (self.total ?? 0)
     out
+  }
+
+  // The first `size` bytes of those that wait. A piece that's larger isn't copied.
+  private var fn taken(self, size: Int) -> Bytes {
+    var out: List[Byte] = []
+    var left = size
+    while left > 0 {
+      let piece = self.waiting[self.first]
+      if piece.len() > left {
+        self.waiting[self.first] = piece.slice(left, piece.len())
+        self.have -= left
+        if out.len() == 0 {
+          return piece.slice(0, left)
+        }
+        out.append(piece.slice(0, left))
+        left = 0
+      } else {
+        self.first += 1
+        self.have -= piece.len()
+        left -= piece.len()
+        if left == 0 and out.len() == 0 {
+          return piece
+        }
+        out.append(piece)
+      }
+    }
+    if self.first == self.waiting.len() {
+      self.waiting = []
+      self.first = 0
+    }
+    out.to_bytes()
   }
 
   private fn of_file(self, path: String, file: fs.File, size: Int) -> Bytes! {
@@ -73,7 +107,7 @@ type Reader {
 
   // Whether everything was given.
   fn at_end(self) -> Bool {
-    self.over and self.waiting.len() == 0
+    self.over
   }
 
   fn close(self) {

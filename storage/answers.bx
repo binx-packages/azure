@@ -11,14 +11,30 @@ import xml
 
 // The answer's XML, whose first element has to be this one.
 fn read(service: String, r: http.Response, root: String) -> xml.Element! {
-  let options = xml.Options(max_depth: 20, max_size: 67_108_864, max_token_size: 1_048_576)
-  let doc = xml.parse_bytes(r.body.to_bytes(), options) catch e {
-    return Failed("azure: {service}: the answer isn't the XML that was expected: {problems.cut(e.message)}")
+  read_text(service, r.body, root)
+}
+
+fn read_text(service: String, body: String, root: String) -> xml.Element! {
+  let doc = xml.parse_bytes(body.to_bytes(), options()) catch e {
+    return not_xml(service, e.message)
   }
   if doc.root.name.local != root {
-    return Failed("azure: {service}: the answer has {problems.cut(doc.root.name.local)} instead of {root}")
+    return another(service, doc.root.name.local, root)
   }
   doc.root
+}
+
+// How deep and how large an answer may be.
+fn options() -> xml.Options {
+  xml.Options(max_depth: 20, max_size: 67_108_864, max_token_size: 1_048_576)
+}
+
+fn not_xml(service: String, why: String) -> Error {
+  Failed("azure: {service}: the answer isn't the XML that was expected: {problems.cut(why)}")
+}
+
+fn another(service: String, got: String, wanted: String) -> Error {
+  Failed("azure: {service}: the answer has {problems.cut(got)} instead of {wanted}")
 }
 
 fn header(r: http.Response, name: String) -> String {

@@ -377,6 +377,27 @@ fn test_lists() -> ! {
   let _ = large.next()
   assert_eq(last([])[0].ends_with("maxresults=5000"), true)
 
+  // Everything that Azure says of a blob, and something that nobody knows yet.
+  http.fake_with(fn(_s) => list_of("<Blob><Name><![CDATA[a<b]]></Name><Properties><Creation-Time>{WHEN}</Creation-Time><Etag>\"1\"</Etag><BlobType>PageBlob</BlobType><Content-Encoding>gzip</Content-Encoding><Content-Language>fr-CA</Content-Language><Content-Disposition>inline</Content-Disposition><Cache-Control>no-cache</Cache-Control><Content-MD5>sum</Content-MD5><AccessTier>Frozen</AccessTier><ArchiveStatus>rehydrate-pending-to-hot</ArchiveStatus><CopyId>c1</CopyId><CopyStatus>failed</CopyStatus><CopyStatusDescription>404</CopyStatusDescription><CopySource>https://other.example/a?sig=hush</CopySource><ImmutabilityPolicyUntilDate>{WHEN}</ImmutabilityPolicyUntilDate><ImmutabilityPolicyMode>locked</ImmutabilityPolicyMode><LegalHold>true</LegalHold><EncryptionScope>shop</EncryptionScope><CustomerProvidedKeySha256>print</CustomerProvidedKeySha256><LastAccessTime>{WHEN}</LastAccessTime><Expiry-Time>{WHEN}</Expiry-Time><Sealed>true</Sealed><x-ms-blob-sequence-number>7</x-ms-blob-sequence-number><New><a><b><c><d>x</d></c></b></a></New></Properties><New>x</New></Blob><Other><Name>no</Name></Other>", ""))
+  let e = menus()?.list().first(5)
+  assert_eq(e.len(), 1)
+  let x = e[0].properties
+  assert_eq(e[0].name, "a<b")
+  assert_eq([x.etag, x.kind.text(), x.tier_text, x.archive_state, x.keep_mode, x.encryption_scope, x.key_print], ["\"1\"", "PageBlob", "Frozen", "rehydrate-pending-to-hot", "locked", "shop", "print"])
+  assert_eq([x.content.encoding, x.content.language, x.content.disposition, x.content.cache, x.content.md5], ["gzip", "fr-CA", "inline", "no-cache", "sum"])
+  assert_eq([x.copy.id, x.copy.state, x.copy.reason, x.copy.source], ["c1", "failed", "404", "https://other.example/a"])
+  assert_eq([x.legal_hold, x.sealed], [true, true])
+  assert_eq(x.sequence, 7)
+  for t in [x.created, x.keep_until, x.last_read, x.expires] {
+    match t {
+      some(t) -> assert_eq(t.unix(), time.parse("2015-06-26T23:39:12Z")?.unix())
+      none -> panic("it has a time")
+    }
+  }
+
+  answer(200, "<Other/>", {})
+  pretend.assert_has(pretend.failure(menus()?.list().first(5)), "the answer has Other instead of EnumerationResults")
+
   // A name that isn't there, and an answer without a list.
   answer(200, "<EnumerationResults><Blobs><Blob/></Blobs></EnumerationResults>", {})
   assert_eq(menus()?.list().first(5)?[0].name, "")

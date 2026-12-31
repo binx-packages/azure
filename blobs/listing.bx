@@ -39,24 +39,35 @@ type Turner {
   given: Int = 0
   most: Int = 100_000
 
+  // The next page as a tree.
   var fn next(self) -> xml.Element?! {
+    let body = match self.ask()? {
+      some(body) -> body
+      none -> return none
+    }
+    let root = answers.read_text(self.request.service.name, body, self.root)
+    self.go_on((root.child("NextMarker") ?? xml.element("NextMarker")).text())
+    root
+  }
+
+  // The same as Azure wrote it: `go_on` then says where the next one begins.
+  fn ask(self) -> String?! {
     if self.over {
       return none
     }
-    let name = self.request.service.name
     if self.given >= self.most {
-      return Failed("azure: {name}: more than {self.most} pages", {"code": "PAGES"})
+      return Failed("azure: {self.request.service.name}: more than {self.most} pages", {"code": "PAGES"})
     }
-    let r = (self.mark == "" ? self.request : self.request.query("marker", self.mark)).send()
-    let root = answers.read(name, r, self.root)
-    let next = root.value("NextMarker") ?? ""
+    (self.mark == "" ? self.request : self.request.query("marker", self.mark)).send()?.body
+  }
+
+  var fn go_on(self, next: String) -> ! {
     if next != "" and next == self.mark {
-      return Failed("azure: {name}: the list goes round: the next page is this one", {"code": "PAGES"})
+      return Failed("azure: {self.request.service.name}: the list goes round: the next page is this one", {"code": "PAGES"})
     }
     self.given += 1
     self.mark = next
     self.over = next == ""
-    root
   }
 }
 
@@ -139,13 +150,13 @@ type Listing {
   // The next page, `none` after the last. After a failure, `next` asks for the same page
   // again.
   var fn next(self) -> Page?! {
-    let root = match self.turner.next()? {
-      some(r) -> r
+    let body = match self.turner.ask()? {
+      some(body) -> body
       none -> return none
     }
-    let blobs = root.child("Blobs") ?? xml.element("Blobs")
-    let folders = blobs.children_named("BlobPrefix").map(fn(e) => name_in(e))
-    Page(blobs.children_named("Blob").map(found), folders)
+    let read = page_in(self.turner.request.service.name, body)
+    self.turner.go_on(read.mark)
+    read.page
   }
 
   // At most this many blobs, in one list.
@@ -167,23 +178,104 @@ fn of(c: Container) -> Listing {
   Listing(Turner(c.ask(kinds.Get, "list"), "EnumerationResults"))
 }
 
-private fn found(e: xml.Element) -> Found {
-  let name = name_in(e)
-  Found(
-    name,
-    e.value("Snapshot") ?? "",
-    answers.is_true(e.value("Deleted") ?? ""),
-    properties.in_list(e),
-    details.tags_in(e.child("Tags"))
-  )
+private type Read {
+  page: Page
+
+  // Where the next page begins.
+  mark: String
+}
+
+/*
+  A page of blobs, read as it comes instead of as a tree: there are thousands of them,
+  with some twenty facts each.
+
+    <EnumerationResults>
+      <Blobs>
+        <Blob>
+          <Name>, <Snapshot>...  <Properties><Etag>...  <Metadata><City>...
+          <Tags><TagSet><Tag><Key>, <Value>
+        <BlobPrefix><Name>
+      <NextMarker>
+*/
+private fn page_in(service: String, body: String) -> Read! {
+  var r = xml.reader_bytes(body.to_bytes(), answers.options())
+  var blobs: List[Found] = []
+  var folders: List[String] = []
+  var mark = ""
+  var one = nothing_found()
+
+  // The names of the elements that are open, the first `depth` of them.
+  var open = ["", "", "", "", "", "", "", ""]
+  var depth = 0
+  var text = ""
+  var encoded = false
+  var key = ""
+  while true {
+    r.next()
+    match r.event {
+      Start(name, attrs, _empty) -> {
+        if depth == 0 and name.local != "EnumerationResults" {
+          return answers.another(service, name.local, "EnumerationResults")
+        }
+        if depth < open.len() {
+          open[depth] = name.local
+        }
+        depth += 1
+        text = ""
+        encoded = attrs.len() > 0 and answers.is_true(r.event.attr("Encoded") ?? "")
+      }
+      Text(t) -> text = text == "" ? t : text + t
+      CData(t) -> text += t
+      End(name) -> {
+        depth -= 1
+        match depth {
+          1 -> mark = name.local == "NextMarker" ? text : mark
+          2 -> {
+            match name.local {
+              "Blob" -> blobs.push(one)
+              "BlobPrefix" -> folders.push(one.name)
+              _ -> {}
+            }
+            one = nothing_found()
+          }
+          3 -> match name.local {
+            "Name" -> one.name = encoded ? url.decode(text) : text
+            "Snapshot" -> one.snapshot = text
+            "Deleted" -> one.deleted = answers.is_true(text)
+            "VersionId" -> one.properties.version = text
+            "IsCurrentVersion" -> one.properties.is_current = answers.is_true(text)
+            _ -> {}
+          }
+          4 -> match open[3] {
+            "Properties" -> one.properties.take(name.local, text)
+            "Metadata" -> one.properties.metadata[name.local.lower()] = text
+            _ -> {}
+          }
+          6 -> match name.local {
+            "Key" -> key = text
+            "Value" -> one.tags[key] = text
+            _ -> {}
+          }
+          _ -> {}
+        }
+        text = ""
+      }
+      Finished -> break
+      Broken(message, _line, _column) -> return answers.not_xml(service, message)
+      _ -> {}
+    }
+  }
+  Read(Page(blobs, folders), mark)
+}
+
+private fn nothing_found() -> Found {
+  Found("", "", false, Properties(), {})
 }
 
 // A name with letters that XML can't have comes with %.
 private fn name_in(e: xml.Element) -> String {
-  match e.child("Name") {
-    some(n) -> answers.is_true(n.attr("Encoded") ?? "") ? url.decode(n.text()) : n.text()
-    none -> ""
-  }
+  let name = e.child("Name") ?? xml.element("Name")
+  answers.is_true(name.attr("Encoded") ?? "") ? url.decode(name.text()) : name.text()
 }
 
 // ================================================================ containers

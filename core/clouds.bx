@@ -43,7 +43,7 @@ enum Cloud {
 */
 enum Api {
   // Blobs, queues, files and tables. The blobs and queues have clients of their own:
-  // `session.blobs("montrealshop")`.
+  // `session.storage("montrealshop")`.
   StorageData
   KeyVault
   ManagedHsm

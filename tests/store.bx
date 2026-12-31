@@ -71,7 +71,7 @@ type Store {
           var all: List[Byte] = []
           for one in root.children_named("Latest") {
             match self.blocks.get("{name} {one.text()}") {
-              some(b) -> all.append(b.to_list())
+              some(b) -> all.append(b)
               none -> return failed(400, "InvalidBlockList")
             }
           }

@@ -96,25 +96,46 @@ type Download {
     if first.end - self.from > most {
       return Invalid("azure: {self.blob.name} has {first.end - self.from} bytes, more than the {most} that are kept in memory: save it, or take it with each_part", {"size": "{first.end - self.from}"})
     }
-    let out: Channel[Bytes] = channel()
-    let _ = self.rest(first, fn(data: Bytes) -> ! {
-      out.send(data)
-    })
-    out.close()
-    var all: List[Byte] = []
-    for data in out {
-      if data.len() == first.end - self.from {
-        return data
-      }
-      all.append(data.to_list())
+    self.say(first.data.len(), first.end - self.from)
+    if first.data.len() == first.end - self.from {
+      return first.data
     }
-    all.to_bytes()
+    var pieces = self.rest(first)
+    var all = [first.data]
+    while true {
+      match pieces.next()? {
+        some(data) -> {
+          all.push(data)
+          self.say(pieces.given - self.from, first.end - self.from)
+        }
+        none -> break
+      }
+    }
+    joined(all)
   }
 
   // Calls `give` with each piece, in order. When `give` fails, the download stops with
   // that failure.
   fn each_part(self, give: fn(Bytes) -> !) -> Properties! {
-    self.rest(self.head()?, give)
+    let first = self.head()
+    if first.data.len() > 0 {
+      give(first.data)
+    }
+    self.say(first.data.len(), first.end - self.from)
+    var pieces = self.rest(first)
+    while true {
+      match pieces.next()? {
+        some(data) -> {
+          give(data) catch e {
+            pieces.stop()
+            return e
+          }
+          self.say(pieces.given - self.from, first.end - self.from)
+        }
+        none -> break
+      }
+    }
+    first.about
   }
 
   // ---------------------------------------------------------------- steps
@@ -145,14 +166,8 @@ type Download {
     Head(data, about, end)
   }
 
-  private fn rest(self, head: Head, give: fn(Bytes) -> !) -> Properties! {
-    let all = head.end - self.from
-    if head.data.len() > 0 or all == 0 {
-      give(head.data)
-    }
-    self.say(head.data.len(), all)
-
-    // The same version as the first piece.
+  // What comes after the first piece, of the same version.
+  private fn rest(self, head: Head) -> Rest {
     var blob = self.blob
     if head.about.etag != "" {
       blob = blob.if_match(head.about.etag)
@@ -160,35 +175,8 @@ type Download {
       blob.when.modified_since = none
       blob.when.unmodified_since = none
     }
-
-    // As many as may be asked for at once, each with a channel of its own: they're given
-    // in the order of the blob.
-    var coming: List[Coming] = []
-    var asked = self.from + head.data.len()
-    var given = asked
-    while given < head.end {
-      while asked < head.end and coming.len() < self.parallel {
-        let count = self.piece < head.end - asked ? self.piece : head.end - asked
-        let got: Channel[Bytes!] = channel(1)
-        let p = spawn get_piece(self, blob, asked, count, got)
-        coming.push(Coming(p, got, count))
-        asked += count
-      }
-      let next = coming[0]
-      coming.remove_at(0)
-      let lost: Bytes! = Unavailable("azure: {self.blob.name}: the process of a piece stopped")
-      let data: Bytes! = next.got.receive() ?? lost
-      let done: ! = passed_on(data, give)
-      done catch e {
-        for c in coming {
-          c.process.stop()
-        }
-        return e
-      }
-      given += next.count
-      self.say(given - self.from, all)
-    }
-    head.about
+    let at = self.from + head.data.len()
+    Rest(self, blob, at, at, head.end)
   }
 
   // One piece, checked. Not private: a process of its own calls it.
@@ -232,6 +220,65 @@ private type Head {
   end: Int
 }
 
+/*
+  The pieces after the first: as many as may be asked for at once, each with a channel of
+  its own. They're given in the order of the blob.
+*/
+private type Rest {
+  download: Download
+  blob: Blob
+
+  // The first byte that wasn't asked for yet, the first that wasn't given, and the end.
+  asked: Int
+  given: Int
+  end: Int
+  coming: List[Coming] = []
+
+  // The next one, `none` after the last. After a failure, nothing comes any more.
+  var fn next(self) -> Bytes?! {
+    let d = self.download
+    while self.asked < self.end and self.coming.len() < d.parallel {
+      let count = d.piece < self.end - self.asked ? d.piece : self.end - self.asked
+      let got: Channel[Bytes!] = channel(1)
+      let p = spawn get_piece(d, self.blob, self.asked, count, got)
+      self.coming.push(Coming(p, got, count))
+      self.asked += count
+    }
+    if self.coming.len() == 0 {
+      return none
+    }
+    let next = self.coming.remove_at(0)
+    let got: Bytes! = next.got.receive() ?? Unavailable("azure: {self.blob.name}: the process of a piece stopped")
+    let data = got catch e {
+      self.stop()
+      return e
+    }
+    self.given += next.count
+    data
+  }
+
+  fn stop(self) {
+    for c in self.coming {
+      c.process.stop()
+    }
+  }
+}
+
+// One after the other. In pairs, so that nothing is copied more than a few times.
+private fn joined(pieces: List[Bytes]) -> Bytes {
+  var now = pieces
+  while now.len() > 1 {
+    var next: List[Bytes] = []
+    var i = 0
+    while i < now.len() {
+      next.push(i + 1 < now.len() ? now[i] + now[i + 1] : now[i])
+      i += 2
+    }
+    now = next
+  }
+  now[0]
+}
+
 private type Coming {
   process: Process
   got: Channel[Bytes!]
@@ -240,10 +287,6 @@ private type Coming {
 
 private fn get_piece(d: Download, blob: Blob, first: Int, count: Int, got: Channel[Bytes!]) {
   got.send(d.piece_of(blob, first, count))
-}
-
-private fn passed_on(data: Bytes!, give: fn(Bytes) -> !) -> ! {
-  give(data?)
 }
 
 private fn checked(ask: request.Request, name: String) -> http.Response! {

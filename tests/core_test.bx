@@ -122,6 +122,35 @@ fn test_dates() -> ! {
       none -> panic("{text} is a time")
     }
   }
+
+  // Every day of eighty years, the same as the language's own reading of dates.
+  var at = 0
+  while at < 80 * 366 * 86_400 {
+    let there = time.from_unix(at)
+    match dates.read(dates.header(there)) {
+      some(got) -> assert_eq(got.unix(), at)
+      none -> panic("{at} is a time")
+    }
+    at += 86_400 + 3_607
+  }
+
+  let wrong = [
+    "Fri, 31 Jun 2015 23:39:12 GMT",
+    "Sun, 29 Feb 2015 23:39:12 GMT",
+    "Fri, 00 Jun 2015 23:39:12 GMT",
+    "Fri, 26 Jux 2015 23:39:12 GMT",
+    "Fri, 26 Jun 2015 24:39:12 GMT",
+    "Fri, 26 Jun 2015 23:60:12 GMT",
+    "Fri, 26 Jun 2015 23:39:xx GMT",
+    "Fri, 26 Jun 2015 23:39:12 EST",
+    "éééééééééééé  GMT"
+  ]
+  for text in wrong {
+    match dates.read(text) {
+      some(_) -> panic("{text} isn't a time")
+      none -> {}
+    }
+  }
   for text in ["", "yesterday", "2015-T"] {
     match dates.read(text) {
       some(_) -> panic("{text} isn't a time")

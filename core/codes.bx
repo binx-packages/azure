@@ -1,7 +1,7 @@
 /*
   codes: what Azure's services call their failures, for `azure.code(e)`.
 
-    blob.upload(data) catch Conflict(e) {
+    blob.put(data) catch Conflict(e) {
       match azure.code(e) {
         some(azure.LeaseIdMissing) -> ...
       }

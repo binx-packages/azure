@@ -99,10 +99,36 @@ fn test_blocks() -> ! {
   let count = shared.number(0)
   let _ = b.upload().block_size(1_000).send_pieces(fn() => next_piece(count, data))
   assert_eq(is_same(b.bytes()?, data), true)
+
+  // One large piece, and small ones that end where a block does.
+  for sizes in [[2_500], [400, 600, 0, 1_000, 1], [1_000, 1_000]] {
+    let given = shared.number(0)
+    let _ = b.upload().block_size(1_000).send_pieces(fn() => piece_of(given, sizes, data))
+    var all = 0
+    for n in sizes {
+      all += n
+    }
+    assert_eq(is_same(b.bytes()?, data.slice(0, all)), true)
+
+    // Asked until it says that it's over, and not again.
+    assert_eq(given.get(), sizes.len() + 1)
+  }
   let before = http.sent().len()
   let _ = b.upload().block_size(1_000).without_checksum().send(some_bytes(1_000))
   assert_eq(http.sent().len(), before + 1)
   assert_eq(pretend.header(http.sent()[before], "content-md5"), "")
+}
+
+fn piece_of(given: shared.Number, sizes: List[Int], data: Bytes) -> Bytes?! {
+  let n = given.add(1) - 1
+  if n >= sizes.len() {
+    return none
+  }
+  var at = 0
+  for i in 0..n {
+    at += sizes[i]
+  }
+  data.slice(at, at + sizes[n])
 }
 
 fn next_piece(count: shared.Number, data: Bytes) -> Bytes?! {

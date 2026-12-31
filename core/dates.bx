@@ -27,8 +27,56 @@ fn read(text: String) -> time.Time? {
   if text == "" {
     return none
   }
+  let seconds = of_header(text)
+  if seconds >= 0 {
+    return time.from_unix(seconds)
+  }
   let t: time.Time? = (text.contains("T") and not text.contains(",") ? time.parse(text) : time.parse_format(text, "ddd, DD MMM YYYY HH:mm:ss [GMT]")) catch _ { none }
   t
+}
+
+let MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/*
+  The seconds since 1970 of "Fri, 26 Jun 2015 23:39:12 GMT", -1 for anything else. A list
+  has thousands of these, all written the same way.
+*/
+private fn of_header(text: String) -> Int {
+  if text.len() != 29 or not text.ends_with(" GMT") {
+    return -1
+  }
+  let day = number(text, 5, 2)
+  let year = number(text, 12, 4)
+  let hour = number(text, 17, 2)
+  let minute = number(text, 20, 2)
+  let second = number(text, 23, 2)
+  var month = 0
+  while month < 12 and not (MONTHS.byte(month * 3) == text.byte(8) and MONTHS.byte(month * 3 + 1) == text.byte(9) and MONTHS.byte(month * 3 + 2) == text.byte(10)) {
+    month += 1
+  }
+  if day < 1 or day > 28 and month == 1 or day > 30 or year < 1970 or month > 11 or hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59 {
+    return -1
+  }
+
+  // Days since 1970, with years that begin in March: the 29th of February is the last
+  // day of one.
+  let y = month < 2 ? year - 1 : year
+  let of_year = (153 * ((month + 10) % 12) + 2) / 5 + day - 1
+  let days = y * 365 + y / 4 - y / 100 + y / 400 + of_year - 719_468
+  days * 86_400 + hour * 3_600 + minute * 60 + second
+}
+
+// The digits of a text at a place, -1 when they aren't.
+private fn number(text: String, at: Int, count: Int) -> Int {
+  var n = 0
+  for i in at..at + count {
+    let b = text.byte(i)
+    if b < 48 or b > 57 {
+      return -1
+    }
+    n = n * 10 + b - 48
+  }
+  n
 }
 
 // Seconds since 1970, as Key Vault has them.
