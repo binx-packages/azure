@@ -14,9 +14,24 @@ type StorageKey {
   #[Sensitive]
   key: Bytes
 
+  // Tables have a signature of their own, over less.
+  private tables: Bool = false
+
   // HMAC-SHA256 of a text, in base64: what Azure compares.
   fn sign(self, text: String) -> String {
     base64.encode(crypto.hmac_sha256(self.key, text.to_bytes()))
+  }
+
+  // The same key, for calls to the account's tables.
+  fn for_tables(self) -> StorageKey {
+    var k = self
+    k.tables = true
+    k
+  }
+
+  // The signature of a request.
+  fn sign_request(self, g: Going) -> String {
+    self.sign(self.tables ? table_text_to_sign(self.account, g) : text_to_sign(self.account, g))
   }
 }
 
@@ -91,6 +106,21 @@ fn text_to_sign(account: String, g: Going) -> String {
     lines.push("{name}:{sorted(values[name] ?? []).join(",")}")
   }
   lines.join("\n")
+}
+
+/*
+  The same for tables: the method, the body's checksum and type, the moment, and the path.
+  Of what comes after the ?, only `comp` counts, and Azure's own headers don't.
+*/
+fn table_text_to_sign(account: String, g: Going) -> String {
+  var path = "/{account}{g.path}"
+  for pair in g.pairs {
+    if pair.lower().starts_with("comp=") {
+      path = "{path}?comp={decoded(pair.slice(5, pair.len()))}"
+    }
+  }
+  let when = g.headers["x-ms-date"] ?? g.headers["date"] ?? ""
+  [g.method, g.headers["content-md5"] ?? "", g.headers["content-type"] ?? "", when, path].join("\n")
 }
 
 private fn sorted(texts: List[String]) -> List[String] {

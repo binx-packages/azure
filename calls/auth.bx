@@ -65,5 +65,5 @@ fn signed(k: StorageKey, going: Going) -> Map[String, String] {
   var g = going
   let now = dates.header(time.now())
   g.headers["x-ms-date"] = now
-  { "x-ms-date": now, "authorization": "SharedKey {k.account}:{k.sign(key.text_to_sign(k.account, g))}" }
+  { "x-ms-date": now, "authorization": "SharedKey {k.account}:{k.sign_request(g)}" }
 }

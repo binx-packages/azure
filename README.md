@@ -16,7 +16,7 @@ fn main() -> ! {
 }
 ```
 
-**It hasn't been tried against the real Azure yet.** It was written from Microsoft's public documentation, its signatures are compared with those of Microsoft's library for Go, and its tests talk to pretend servers. If something behaves differently with a real account, please open an issue.
+**It hasn't been tried against the real Azure yet.** It was written from Microsoft's public documentation, and its signatures are compared with those of Microsoft's library for Go. Blobs, queues, tables and signed addresses work with [Azurite](#tests), Microsoft's own emulator; the rest of its tests talk to pretend servers. If something behaves differently with a real account, please open an issue.
 
 ## Contents
 
@@ -217,6 +217,14 @@ let storage = azure.storage_with_key("montrealshop", key, azure.Settings())
 `azure.blob_at(address, settings)`, `azure.container_at(address, settings)` and `azure.queue_at(address, settings)` take a whole address with its signature, and need no session.
 
 `UseDevelopmentStorage=true` as the connection string is Azurite, the emulator, on this computer.
+
+Tables have no functions of their own. Their calls are signed, and take and give JSON:
+
+```
+let tables = storage.service(azure.InTables)
+let _ = tables.request(azure.Post, "/orders").json(order).send()
+let back: Order = tables.get("/orders(PartitionKey='laval',RowKey='1042')")
+```
 
 ## Blobs
 
@@ -609,11 +617,11 @@ A line means that library doesn't do it.
 With [Azurite](https://github.com/Azure/Azurite), Microsoft's emulator, in an empty folder:
 
 ```sh
-azurite --silent --skipApiVersionCheck
+azurite --silent
 AZURITE="UseDevelopmentStorage=true" binx test interop/azurite_test.bx
 ```
 
-It makes containers and queues with names of its own, and removes them. It refuses an address that isn't this computer's.
+It makes containers, queues and tables with names of its own, and removes them. It refuses an address that isn't this computer's. Tried with Azurite 3.38. Azure itself, with a real account, wasn't tried.
 
 ## License
 

@@ -3,6 +3,7 @@
 
 import azure
 import fs
+import http
 import json
 import storage.{grants, sas}
 import storage.key.{Going}
@@ -133,4 +134,37 @@ fn test_addresses_as_microsofts_library_signs_them() -> ! {
     seen += 1
   }
   assert_eq(seen, 11)
+}
+
+// Tables sign less, with the moment on a line of its own. The key's answer was worked out
+// with another program (Python's hmac), and Azurite accepts the same.
+fn test_tables_sign_in_their_own_way() -> ! {
+  let when = "Sun, 11 Oct 2009 19:52:39 GMT"
+  let going = Going(
+    "POST",
+    "/Tables",
+    ["timeout=20", "Comp=acl", "%24top=5"],
+    { "x-ms-date": when, "x-ms-version": "2025-11-05", "content-type": "application/json", "if-match": "*" },
+    27
+  )
+  assert_eq(key.table_text_to_sign("testaccount1", going), "POST\n\napplication/json\n{when}\n/testaccount1/Tables?comp=acl")
+  let read = Going("GET", "/Tables", [], {"date": when, "content-md5": "abc="}, 0)
+  assert_eq(key.table_text_to_sign("testaccount1", read), "GET\nabc=\n\n{when}\n/testaccount1/Tables")
+
+  let k = key.storage_key("montrealshop", pretend.KEY)
+  assert_eq(k.for_tables().sign_request(read), "nvTU3yC7fWSE1cqWeBxQ1oUPskEb2RNxz2k/wRHXh2E=")
+  assert(k.sign_request(read) != k.for_tables().sign_request(read), "blobs and queues sign more")
+}
+
+// The whole way: what a call to a table sends is signed as tables want it.
+fn test_a_call_to_a_table() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("[]"))
+  let s = azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())
+  let _ = s.service(azure.InTables).request(azure.Post, "/Tables").query("comp", "acl").json({"TableName": "menus"}).send()
+  let sent = http.sent()[0]
+  let when = pretend.header(sent, "x-ms-date")
+  let k = key.storage_key("montrealshop", pretend.KEY)
+  let text = "POST\n\napplication/json\n{when}\n/montrealshop/Tables?comp=acl"
+  assert_eq(pretend.header(sent, "authorization"), "SharedKey montrealshop:{k.sign(text)}")
 }

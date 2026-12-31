@@ -2,7 +2,7 @@
   The same calls with Azurite, Microsoft's storage for developing. Start one in an empty
   folder, and say where it is with a connection string:
 
-    azurite --silent --skipApiVersionCheck
+    azurite --silent
     AZURITE="UseDevelopmentStorage=true" binx test interop/azurite_test.bx
 
   Without AZURITE these tests do nothing. What they make has names of its own, and is
@@ -10,6 +10,7 @@
 */
 
 import azure
+import base64
 import core.addresses
 import crypto
 import env
@@ -136,4 +137,80 @@ fn messages_in(q: azure.Queue) -> ! {
   assert_eq(q.properties()?.messages, 0)
   let open = azure.queue_at(q.signed_address(azure.grant([azure.CanAdd], 60).over_http_too())?, pretend.quick())
   let _ = open.send("un")
+}
+
+fn test_tables() -> ! {
+  let s = match storage()? {
+    some(s) -> s
+    none -> return
+  }
+  let tables = s.service(azure.InTables)
+  let table = "binx{crypto.random_bytes(6).hex()}"
+  let _ = tables.request(azure.Post, "/Tables").json({"TableName": table}).send()
+  let said = pretend.failure_of(rows_in(tables, table))
+  let _ = tables.request(azure.Delete, "/Tables('{table}')").send()
+  assert_eq(said, pretend.WORKED)
+}
+
+type Order {
+  PartitionKey: String
+  RowKey: String
+  dish: String
+  price: Float
+}
+
+// Tables have no functions of their own here: signed calls, with JSON.
+fn rows_in(tables: azure.Service, table: String) -> ! {
+  let order = Order("laval", "1042", "Crêpes à l'érable", 12.5)
+  let _ = tables.request(azure.Post, "/{table}").json(order).send()
+  let row = "/{table}(PartitionKey='laval',RowKey='1042')"
+  let r = tables.request(azure.Get, row).send()
+  let back: Order = tables.get(row)
+  assert_eq(back, order)
+
+  // The same row twice, a version that isn't there, and a question with a filter.
+  pretend.assert_has(pretend.failure(tables.request(azure.Post, "/{table}").json(order).send()), "Conflict: ")
+  pretend.assert_has(pretend.failure(tables.request(azure.Put, row).if_match("W/\"other\"").json(order).send()), "Conflict: ")
+  let _ = tables.request(azure.Put, row).if_match(r.header_of("etag") ?? "*").json(Order("laval", "1042", "Poutine", 9.75)).send()
+  let found = tables.request(azure.Get, "/{table}()").query("$filter", "price lt 10.0 and dish eq 'Poutine'").send()
+  pretend.assert_has(found.body, "1042")
+  let _ = tables.request(azure.Delete, row).if_match("*").send()
+  pretend.assert_has(pretend.failure(tables.request(azure.Get, row).send()), "NotFound: ")
+}
+
+fn test_a_signature_for_the_account() -> ! {
+  let s = match storage()? {
+    some(s) -> s
+    none -> return
+  }
+  let c = s.blobs().container(name())
+  let _ = c.create()
+  let said = pretend.failure_of(opened_with_a_signature(s, c))
+  c.delete()
+  assert_eq(said, pretend.WORKED)
+}
+
+fn opened_with_a_signature(s: azure.Storage, c: azure.Container) -> ! {
+  let b = c.blob("menu.txt")
+  let _ = b.put_text("bonjour")
+  let read = s.signature(azure.grant([azure.CanRead], 60).over_http_too(), [azure.InBlobs], [azure.ObjectLevel])
+  let theirs = azure.blob_at("{b.address()}?{read}", pretend.quick())
+  assert_eq(theirs.text()?, "bonjour")
+  pretend.assert_has(pretend.failure(theirs.put_text("x")), "Forbidden: ")
+
+  // For queues only: it opens no blob.
+  let other = s.signature(azure.grant([azure.CanRead], 60).over_http_too(), [azure.InQueues], [azure.ObjectLevel])
+  pretend.assert_has(pretend.failure(azure.blob_at("{b.address()}?{other}", pretend.quick())?.text()), "Forbidden: ")
+}
+
+fn test_a_wrong_key() -> ! {
+  let s = match storage()? {
+    some(s) -> s
+    none -> return
+  }
+  let wrong = base64.encode(crypto.random_bytes(64))
+  let theirs = azure.storage_with_key(s.account, wrong, pretend.quick())?.at(azure.InBlobs, s.blobs().service.address)
+  let said = pretend.failure(theirs.blobs().container("menus")?.exists())
+  pretend.assert_has(said, "Forbidden: ")
+  assert(not said.contains(wrong), said)
 }

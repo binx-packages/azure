@@ -88,7 +88,11 @@ type Storage {
   private fn made(self, word: String) -> Service {
     let address = self.places[word] ?? "https://{self.account}.{word}.{self.suffix}"
     let host = addresses.host_of(address)
-    let service = Service(self.session, host, address, self.how, self.audience, [host])
+    let how = match self.how {
+      ByKey(k) -> word == "table" ? auth.ByKey(k.for_tables()) : self.how
+      _ -> self.how
+    }
+    let service = Service(self.session, host, address, how, self.audience, [host])
     let versioned = service.with_header("x-ms-version", self.session.settings.storage_version)
     word == "table" ? versioned.with_header("accept", "application/json;odata=minimalmetadata") : versioned
   }
