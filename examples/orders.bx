@@ -1,0 +1,97 @@
+/*
+  orders.bx: a worker that takes orders from a queue, and the password of its database
+  from Key Vault.
+
+    binx run orders.bx
+
+  It runs without an account: `cloud` is a small pretend one inside of the program. With a
+  real one, the session is `azure.session()`, and the names are enough.
+*/
+
+import azure
+import http
+import json
+import net
+import shared
+
+type Order {
+  id: Int
+  city: String
+}
+
+fn main() -> ! {
+  // Only for the pretend one.
+  let address = pretend_cloud()
+  let session = azure.session_with_token("a-pretend-token", azure.Settings())
+  let vault = azure.vault_at(session, address)
+  let orders = session.storage("montrealshop")?.at(azure.InQueues, "{address}/montrealshop")?.queues().queue("commandes")
+
+  // With a real one:
+  // let session = azure.session()
+  // let vault = session.vault("montreal-shop")
+  // let orders = session.storage("montrealshop")?.queues().queue("commandes")
+
+  // The value only comes out when it's asked for: printing the secret doesn't compile.
+  let password = vault.get("database")?.value
+  print("the password has {password.reveal().len()} letters")
+
+  for order in [Order(1042, "Montréal"), Order(1043, "Laval")] {
+    let _ = orders.send(json.encode(order))
+  }
+
+  // Hidden from the other workers for 30 seconds: longer than one order takes. What isn't
+  // deleted by then comes back.
+  while true {
+    let messages = orders.receive(16, 30)
+    if messages.len() == 0 {
+      break
+    }
+    for m in messages {
+      let order: Order = json.decode(m.text)
+      print("order {order.id} for {order.city}")
+      m.delete()
+    }
+  }
+}
+
+// ================================================================ the pretend cloud
+
+fn pretend_cloud() -> String {
+  let l = net.listen_on("127.0.0.1", 0) catch _ { panic("no free port") }
+  let waiting: shared.Table[Int, String] = shared.table()
+  let count = shared.number(0)
+  spawn http.serve_on(l, 0, fn(req) => cloud(req, waiting, count), http.Immediate, http.start_plain)
+  "http://127.0.0.1:{l.port}"
+}
+
+fn cloud(req: http.Request, waiting: shared.Table[Int, String], count: shared.Number) -> http.Response {
+  if req.path.starts_with("/secrets/") {
+    return http.text('{"value":"un-deux-trois","id":"https://montreal-shop.vault.azure.net/secrets/database/1"}')
+  }
+  match req.method {
+    "POST" -> {
+      let n = count.add(1)
+      let from = (req.body.find("<MessageText>") ?? 0) + 13
+      waiting.put(n, req.body.slice(from, req.body.find("</MessageText>") ?? from))
+      list([message(n, "")]).status(201)
+    }
+    "DELETE" -> {
+      let at = (req.path.find_last("/") ?? 0) + 1
+      waiting.forget(req.path.slice(at, req.path.len()).to_int() ?? 0)
+      http.text("").status(204)
+    }
+    _ -> {
+      var keys = waiting.keys()
+      keys.sort()
+      list(keys.map(fn(n) => message(n, waiting.get(n) ?? "")))
+    }
+  }
+}
+
+fn message(n: Int, text: String) -> String {
+  "<QueueMessage><MessageId>{n}</MessageId><PopReceipt>r{n}</PopReceipt><DequeueCount>1</DequeueCount><MessageText>{text}</MessageText></QueueMessage>"
+}
+
+fn list(all: List[String]) -> http.Response {
+  http.text("<QueueMessagesList>{all.join("")}</QueueMessagesList>")
+}

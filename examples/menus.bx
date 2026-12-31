@@ -1,0 +1,101 @@
+/*
+  menus.bx: a café's menus in blob storage: send one, list them, get one back.
+
+    binx run menus.bx
+
+  It runs without an account: `shelf` is a small pretend storage inside of the program.
+  With a real one, leave out what is marked, and the session finds your credentials.
+*/
+
+import azure
+import http
+import net
+import shared
+import url
+
+// A key that opens nothing but the pretend storage.
+let PRETEND_KEY = "bW9udHJlYWwtcXVlYmVjLWxhdmFsLWdhdGluZWF1LXNoZXJicm9va2U="
+
+fn main() -> ! {
+  // Only for the pretend one.
+  let storage = azure.connect("AccountName=montrealshop;AccountKey={PRETEND_KEY};BlobEndpoint={pretend_storage()}/montrealshop", azure.Settings())
+
+  // With a real one:
+  // let storage = azure.session()?.storage("montrealshop")
+  let menus = storage.blobs().container("menus")
+
+  // Send it. A larger one goes in blocks, several at once: `.send_file("carte.pdf")`.
+  let brunch = menus.blob("hiver/brunch.txt")
+  let sent = brunch.upload().content_type("text/plain; charset=utf-8").send_text("Crêpes 12.50 $\nCafé au lait 5.25 $\n")
+  print("sent {brunch.name}")
+
+  // List them, a page at a time.
+  var pages = menus.list().prefix("hiver/")
+  while true {
+    let page = pages.next()
+    match page {
+      some(p) -> {
+        for b in p.blobs {
+          print("{b.name}: {b.properties.size} bytes")
+        }
+      }
+      none -> break
+    }
+  }
+
+  // Get it back. `save(path)` writes it to a file.
+  print(brunch.text()?.trim())
+
+  // Only if nobody changed it meanwhile.
+  let _ = brunch.if_match(sent.etag).put_text("Crêpes 13.00 $\n")
+  let _ = brunch.if_match(sent.etag).put_text("Crêpes 11.00 $\n") catch Conflict {
+    print("somebody else changed it first")
+    azure.Changed()
+  }
+
+  // What isn't there is a NotFound, like everywhere in BinX.
+  let summer = menus.blob("ete/brunch.txt")?.text() catch NotFound(e) {
+    print(e.message)
+    "closed in summer"
+  }
+  print(summer)
+}
+
+// ================================================================ the pretend storage
+
+type Kept {
+  text: String
+  version: Int
+}
+
+fn pretend_storage() -> String {
+  let l = net.listen_on("127.0.0.1", 0) catch _ { panic("no free port") }
+  let files: shared.Table[String, Kept] = shared.table()
+  spawn http.serve_on(l, 0, fn(req) => shelf(req, files), http.Immediate, http.start_plain)
+  "http://127.0.0.1:{l.port}"
+}
+
+fn shelf(req: http.Request, files: shared.Table[String, Kept]) -> http.Response {
+  let name = url.decode(req.path.replace("/montrealshop/menus/", ""))
+  let old = files.get(name) ?? Kept("", 0)
+  if req.method == "PUT" {
+    if (req.header("if-match") ?? "\"{old.version}\"") != "\"{old.version}\"" {
+      return failed(412, "ConditionNotMet", "The condition specified using HTTP conditional header(s) is not met.")
+    }
+    files.put(name, Kept(req.body, old.version + 1))
+    return http.text("").status(201).with_header("ETag", "\"{old.version + 1}\"")
+  }
+  if req.path.ends_with("/menus") {
+    let all = files.keys().map(fn(n) => "<Blob><Name>{n}</Name><Properties><Content-Length>{(files.get(n) ?? old).text.len()}</Content-Length></Properties></Blob>")
+    return http.text("<EnumerationResults><Blobs>{all.join("")}</Blobs><NextMarker/></EnumerationResults>")
+  }
+  if old.version == 0 {
+    return failed(404, "BlobNotFound", "The specified blob does not exist.")
+  }
+  let size = old.text.len()
+  http.text(old.text).status(206).with_header("Content-Range", "bytes 0-{size - 1}/{size}").with_header("ETag", "\"{old.version}\"")
+}
+
+fn failed(status: Int, code: String, text: String) -> http.Response {
+  http.text("<Error><Code>{code}</Code><Message>{text}</Message></Error>").status(status).with_header("x-ms-error-code", code)
+}

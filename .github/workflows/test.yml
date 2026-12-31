@@ -1,5 +1,5 @@
 # Every push and pull request runs the package's tests (pretend servers, no account at
-# Google needed) on Linux and macOS, with 100% coverage required (test.sh). Once a week too, so a new BinX that
+# Microsoft needed) on Linux and macOS, with 100% coverage required (test.sh). Once a week too, so a new BinX that
 # breaks something shows up even when nothing here changed.
 name: tests
 
@@ -35,10 +35,10 @@ jobs:
       - run: ./test.sh
 
       # The packages it uses reach what binx.json allows them, and no more.
-      - run: binx check --permissions gcp.bx
+      - run: binx check --permissions azure.bx
 
       # The examples still run. They ask nobody outside of the computer.
       - run: |
           cd examples
-          for one in storage orders key; do binx check $one.bx || exit 1; done
-          for one in storage orders key; do HTTPS_PROXY=http://127.0.0.1:9 binx run $one.bx || exit 1; done
+          for one in menus orders share; do binx check $one.bx || exit 1; done
+          for one in menus orders share; do HTTPS_PROXY=http://127.0.0.1:9 binx run $one.bx || exit 1; done

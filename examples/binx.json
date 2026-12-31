@@ -1,0 +1,17 @@
+{
+  "name": "azure_examples",
+  "dependencies": {
+    "azure": ".."
+  },
+  "permissions": {
+    "azure": [
+      "network",
+      "files",
+      "environment",
+      "programs"
+    ],
+    "xml": [
+      "files"
+    ]
+  }
+}

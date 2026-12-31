@@ -1,0 +1,44 @@
+/*
+  share.bx: addresses that open one blob for a while, for people without an account.
+
+    binx run share.bx
+
+  Nothing goes over the network: the signature is made here, with the account's key. With
+  `azure.session()` instead of a key, Azure is asked for one of a few hours, and nobody
+  has to keep the account's.
+*/
+
+import azure
+import time
+import url
+
+// A made-up key. A real one comes from the environment or from a vault.
+let KEY = "bW9udHJlYWwtcXVlYmVjLWxhdmFsLWdhdGluZWF1LXNoZXJicm9va2U="
+
+fn show(what: String, address: String) {
+  print("{what}:")
+  for p in url.pairs_in(address.slice((address.find("?") ?? 0) + 1, address.len())) {
+    // The signature is what opens it: it isn't something to print.
+    print("  {p.name} = {p.name == "sig" ? "..." : p.value}")
+  }
+}
+
+fn main() -> ! {
+  let menus = azure.storage_with_key("montrealshop", KEY, azure.Settings())?.blobs().container("menus")
+  let opening = time.parse("2027-01-04T13:00:00Z")
+
+  // To read one menu for an hour, shown as a PDF with a name of its own.
+  let read = azure.grant([azure.CanRead], 3_600).from(opening).shown_as("application/pdf", "attachment; filename=\"brunch.pdf\"")
+  show("a menu", menus.blob("hiver/brunch.pdf")?.signed_address(read)?)
+
+  // To send one new file, from one address only.
+  let send = azure.grant([azure.CanCreate], 600).from(opening).only_from("203.0.113.5")
+  show("a place for a photo", menus.blob("photos/1042.jpg")?.signed_address(send)?)
+
+  // Too long: whoever has the address can use it all that time.
+  let year = menus.blob("hiver/brunch.pdf")?.signed_address(azure.grant([azure.CanRead], 31_536_000)) catch Invalid(e) {
+    print(e.message)
+    ""
+  }
+  assert_eq(year, "")
+}
