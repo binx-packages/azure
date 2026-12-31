@@ -1,0 +1,139 @@
+/*
+  The same calls with Azurite, Microsoft's storage for developing. Start one in an empty
+  folder, and say where it is with a connection string:
+
+    azurite --silent --skipApiVersionCheck
+    AZURITE="UseDevelopmentStorage=true" binx test interop/azurite_test.bx
+
+  Without AZURITE these tests do nothing. What they make has names of its own, and is
+  deleted at the end.
+*/
+
+import azure
+import core.addresses
+import crypto
+import env
+import fs
+import http
+import tests.pretend
+
+fn storage() -> azure.Storage?! {
+  let text = env.get("AZURITE") ?? ""
+  if text == "" {
+    print("no AZURITE: nothing was tested")
+    return none
+  }
+  let _ = pretend.clean()
+  http.stop_faking()
+  let s = azure.connect(text, pretend.quick())
+
+  // It writes and deletes: never in a real account.
+  assert(addresses.is_here(s.blobs().service.address), "AZURITE is on this computer")
+  s
+}
+
+fn name() -> String {
+  "binx-{crypto.random_bytes(6).hex()}"
+}
+
+fn test_blobs() -> ! {
+  let s = match storage()? {
+    some(s) -> s
+    none -> return
+  }
+  let c = s.blobs().container(name())
+  let _ = c.create()
+  assert_eq(c.ensure()?, false)
+  let said = pretend.failure_of(blobs_in(s, c))
+  c.delete()
+  assert_eq(said, pretend.WORKED)
+}
+
+fn blobs_in(s: azure.Storage, c: azure.Container) -> ! {
+  let home = fs.temp_dir()
+  let b = c.blob("2026/carte été (1)+$.txt")
+  let done = b.upload().content_type("text/plain").metadata({"city": "Laval"}).tags({"city": "Laval QC"}).send_text("bonjour")
+  assert_eq(b.text()?, "bonjour")
+  let p = b.properties()
+  assert_eq([p.etag, p.content.type, p.metadata["city"] ?? ""], [done.etag, "text/plain", "Laval"])
+  assert_eq(b.tags()?["city"] ?? "", "Laval QC")
+  pretend.assert_has(pretend.failure(b.if_new().put_text("x")), "Conflict: ")
+  pretend.assert_has(pretend.failure_of(b.if_match("\"other\"").delete()), "Conflict: ")
+
+  // Blocks, pieces, and a file.
+  let data = crypto.random_bytes(1_000_003)
+  let big = c.blob("big")
+  let _ = big.upload().block_size(100_000).send(data)
+  let _ = big.download().piece_size(70_000).save("{home}/big")
+  assert_eq(crypto.sha256(fs.read_raw("{home}/big")?).hex(), crypto.sha256(data).hex())
+  assert_eq(big.blocks().list()?.len(), 11)
+  assert_eq(big.download().range(5, 10).bytes()?.hex(), data.slice(5, 15).hex())
+
+  // Snapshots, leases, copies, lists.
+  let moment = b.take_snapshot()
+  let _ = b.put_text("bonsoir")
+  assert_eq(b.at_snapshot(moment).text()?, "bonjour")
+  let lease = b.take_lease(15)
+  pretend.assert_has(pretend.failure(b.put_text("x")), "Conflict: ")
+  let _ = b.with_lease(lease.id).put_text("bonne nuit")
+  lease.renew()
+  lease.release()
+  let copy = c.blob("copy")
+  let _ = copy.copy_of(b)?.start()
+  assert_eq(copy.wait_for_copy(10_000)?.state, "success")
+  assert_eq(copy.text()?, "bonne nuit")
+  var names: List[String] = []
+  var pages = c.list().page_size(1)
+  while true {
+    match pages.next()? {
+      some(page) -> names.append(page.blobs.map(fn(o) => o.name))
+      none -> break
+    }
+  }
+  assert_eq(names, ["2026/carte été (1)+$.txt", "big", "copy"])
+  b.delete_with_snapshots()
+  assert_eq(b.exists()?, false)
+
+  // Addresses signed here, opened by somebody without the key.
+  let read = copy.signed_address(azure.grant([azure.CanRead], 60).over_http_too())
+  assert_eq(azure.blob_at(read, pretend.quick())?.text()?, "bonne nuit")
+  pretend.assert_has(pretend.failure_of(azure.blob_at(read, pretend.quick())?.delete()), "F")
+  let list = c.signed_address(azure.grant([azure.CanList], 60).over_http_too())
+  assert_eq(azure.container_at(list, pretend.quick())?.list().first(10)?.len(), 2)
+
+  let out = s.blobs().delete_all([copy, big])
+  assert_eq(out.len(), 2)
+  let log = c.blob("log").appending()
+  let _ = log.create()
+  assert_eq(log.append("un\n".to_bytes())?.at, 0)
+  assert_eq(log.append("deux\n".to_bytes())?.at, 3)
+  assert_eq(c.blob("log")?.text()?, "un\ndeux\n")
+}
+
+fn test_queues() -> ! {
+  let s = match storage()? {
+    some(s) -> s
+    none -> return
+  }
+  let q = s.queues().queue(name())
+  q.create()
+  let said = pretend.failure_of(messages_in(q))
+  q.delete()
+  assert_eq(said, pretend.WORKED)
+}
+
+fn messages_in(q: azure.Queue) -> ! {
+  let _ = q.send("Commande <1042> & été")
+  assert_eq(q.peek(1)?[0].text, "Commande <1042> & été")
+  let m = q.receive(1, 30)?[0]
+  assert_eq(q.receive(1, 30)?.len(), 0)
+  let later = m.update("à moitié", 0)
+  assert_eq(q.receive(1, 30)?[0].text, "à moitié")
+  pretend.assert_has(pretend.failure_of(later.delete()), "azure: ")
+  let _ = q.in_base64().send("\u{0}")
+  assert_eq(q.properties()?.messages, 2)
+  q.clear()
+  assert_eq(q.properties()?.messages, 0)
+  let open = azure.queue_at(q.signed_address(azure.grant([azure.CanAdd], 60).over_http_too())?, pretend.quick())
+  let _ = open.send("un")
+}
