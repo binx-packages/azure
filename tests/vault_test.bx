@@ -1,0 +1,246 @@
+// The secrets of Key Vault: values that don't show, and vaults that ask for a token of
+// something else.
+
+import azure
+import http
+import shared
+import tests.pretend
+import time
+
+let HOST = "https://montreal-shop.vault.azure.net"
+let VALUE = "le mot de passe"
+
+fn vault() -> azure.Vault! {
+  azure.session_with_token("the-token", pretend.quick())?.vault("montreal-shop")
+}
+
+fn sent() -> String {
+  let all = http.sent()
+  let q = all[all.len() - 1]
+  "{q.method} {q.url.replace(HOST, "")}"
+}
+
+fn body() -> String {
+  let all = http.sent()
+  all[all.len() - 1].body
+}
+
+let ONE = '{"value":"le mot de passe","id":"https://montreal-shop.vault.azure.net/secrets/database/v1","contentType":"password","attributes":{"enabled":true,"nbf":1767225600,"exp":1798761600,"created":1767225600,"updated":1767225601,"recoverableDays":90},"tags":{"city":"Laval"},"managed":true}'
+let GONE = '{"recoveryId":"https://montreal-shop.vault.azure.net/deletedsecrets/database","deletedDate":1767225600,"scheduledPurgeDate":1775001600,"id":"https://montreal-shop.vault.azure.net/secrets/database/v1","attributes":{"enabled":false}}'
+
+fn answer(text: String) {
+  http.fake_with(fn(_s) => http.text(text))
+}
+
+fn test_a_secret() -> ! {
+  let _ = pretend.clean()
+  answer(ONE)
+  let s = vault()?.get("database")
+  assert_eq(sent(), "GET /secrets/database?api-version=7.6")
+  assert_eq(pretend.header(http.sent()[0], "authorization"), "Bearer the-token")
+  assert_eq([s.name, s.version, s.about.kind, s.about.tags["city"] ?? ""], ["database", "v1", "password", "Laval"])
+  assert_eq([s.about.enabled, s.managed], [true, true])
+  assert_eq(s.recovery_days, 90)
+  assert_eq(s.value.reveal(), VALUE)
+  assert_eq([s.value.same(VALUE), s.value.same("x")], [true, false])
+  let _ = vault()?.get_version("database", "v1")
+  assert_eq(sent(), "GET /secrets/database/v1?api-version=7.6")
+
+  // The names of vaults and of secrets.
+  let _ = azure.session_with_token("x", pretend.quick())?.vault("Montreal-Shop")
+  for bad in ["", "a", "evil.example/", "montreal--shop", "a".repeat(25)] {
+    pretend.assert_has(pretend.failure(azure.session_with_token("x", pretend.quick())?.vault(bad)), "Invalid: azure: a vault's name")
+  }
+  for bad in ["", "a/b", "../x", "a?b", "é", "a".repeat(128)] {
+    pretend.assert_has(pretend.failure(vault()?.get(bad)), "Invalid: azure: a secret's name")
+  }
+}
+
+fn test_writing() -> ! {
+  let _ = pretend.clean()
+  answer(ONE)
+  let _ = vault()?.set("database", VALUE)
+  assert_eq(sent(), "PUT /secrets/database?api-version=7.6")
+  assert_eq(body(), '{"value":"le mot de passe","attributes":{"enabled":true},"tags":{}}')
+  let starts = time.parse("2026-01-01T00:00:00Z")
+  let ends = time.parse("2027-01-01T00:00:00Z")
+  let _ = vault()?.set_with("database", VALUE, azure.About("password", false, starts, ends, {"city": "Laval"}))
+  assert_eq(body(), '{"value":"le mot de passe","contentType":"password","attributes":{"enabled":false,"nbf":1767225600,"exp":1798761600},"tags":{"city":"Laval"}}')
+  let _ = vault()?.update("database", "v1", azure.About(enabled: false))
+  assert_eq(sent(), "PATCH /secrets/database/v1?api-version=7.6")
+  assert_eq(body(), '{"attributes":{"enabled":false},"tags":{}}')
+  let _ = vault()?.update("database", "", azure.About())
+  assert_eq(sent(), "PATCH /secrets/database?api-version=7.6")
+  pretend.assert_has(pretend.failure(vault()?.set("database", "")), "Invalid: azure: the value of the secret database is empty")
+
+  // A vault that says it back in a failure.
+  http.fake_with(fn(_s) => http.text('{"error":{"code":"BadParameter","message":"bad value: le mot de passe"}}').status(400))
+  assert_eq(pretend.failure(vault()?.set("database", VALUE)), "Invalid: azure: montreal-shop.vault.azure.net: bad value: [hidden] [BadParameter]")
+}
+
+fn test_deleting() -> ! {
+  let _ = pretend.clean()
+  answer(GONE)
+  let d = vault()?.delete("database")
+  assert_eq(sent(), "DELETE /secrets/database?api-version=7.6")
+  assert_eq([d.name, "{d.about.enabled}"], ["database", "false"])
+  match d.gone {
+    some(t) -> assert_eq(t.unix(), 1_775_001_600)
+    none -> panic("it says when")
+  }
+  let _ = vault()?.deleted("database")
+  assert_eq(sent(), "GET /deletedsecrets/database?api-version=7.6")
+  let _ = vault()?.recover("database")
+  assert_eq(sent(), "POST /deletedsecrets/database/recover?api-version=7.6")
+  vault()?.purge("database")
+  assert_eq(sent(), "DELETE /deletedsecrets/database?api-version=7.6")
+}
+
+fn test_copies() -> ! {
+  let _ = pretend.clean()
+  answer('{"value":"a-backup"}')
+  let b = vault()?.backup("database")
+  assert_eq(sent(), "POST /secrets/database/backup?api-version=7.6")
+  answer(ONE)
+  let _ = vault()?.restore(b)
+  assert_eq(sent(), "POST /secrets/restore?api-version=7.6")
+  assert_eq(body(), '{"value":"a-backup"}')
+  answer("\{\}")
+  pretend.assert_has(pretend.failure(vault()?.backup("database")), "the answer has no backup")
+}
+
+fn is_over[T](page: List[T]?) -> Bool {
+  match page {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn test_lists() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => http.text(s.url.contains("skiptoken") ? '{"value":[]}' : '{"value":[{"id":"https://montreal-shop.vault.azure.net/secrets/database","attributes":{"enabled":true}}],"nextLink":"' + HOST + '/secrets?api-version=7.6&$skiptoken=x"}'))
+  var pages = vault()?.list().page_size(5).at_most(4)
+  let all = pages.next()? ?? []
+  assert_eq(sent(), "GET /secrets?maxresults=5&api-version=7.6")
+  assert_eq([all[0].name, all[0].version, all[0].value.reveal()], ["database", "", ""])
+  assert_eq(pages.mark(), "{HOST}/secrets?api-version=7.6&$skiptoken=x")
+  let last = pages.next()? ?? []
+  assert_eq(last.len(), 0)
+  let after = pages.next()
+  assert(is_over(after), "nothing after the last page")
+  var versions = vault()?.versions("database")
+  let _ = versions.next()
+  assert_eq(sent(), "GET /secrets/database/versions?api-version=7.6")
+  var later = vault()?.list().starting_at("{HOST}/secrets?api-version=7.6&$skiptoken=x")
+  let _ = later.next()
+  assert_eq(sent(), "GET /secrets?api-version=7.6&$skiptoken=x")
+
+  answer('{"value":[' + GONE + "]\}")
+  var deleted = vault()?.list_deleted().at_most(2)
+  let gone = deleted.next()? ?? []
+  assert_eq(gone[0].name, "database")
+  assert_eq(sent(), "GET /deletedsecrets?api-version=7.6")
+  assert_eq(deleted.mark(), "")
+  let nothing = deleted.next()
+  assert(is_over(nothing), "nothing after the last page")
+  var some_later = vault()?.list_deleted().starting_at("/deletedsecrets?x=1")
+  let _ = some_later.next()
+  assert_eq(sent(), "GET /deletedsecrets?x=1&api-version=7.6")
+}
+
+fn test_answers_that_arent() -> ! {
+  let _ = pretend.clean()
+  for text in ["\{\}", '{"id":7}', '{"id":"https://x/keys/a"}', '{"id":"https://x/keys/a/b"}'] {
+    answer(text)
+    pretend.assert_has(pretend.failure(vault()?.get("database")), "Failed: azure: the vault's answer isn't a secret")
+  }
+  answer("<html>")
+  pretend.assert_has(pretend.failure(vault()?.get("database")), "Failed: azure: montreal-shop.vault.azure.net: the answer isn't JSON")
+
+  // The text of the answer isn't said: it can have the value.
+  answer('{"value":"le mot de passe"')
+  pretend.assert_lacks(pretend.failure(vault()?.get("database")), VALUE)
+}
+
+// ================================================================ who gets a token
+
+fn test_which_vaults() -> ! {
+  let _ = pretend.clean()
+  let s = azure.session_with_token("the-token", pretend.quick())
+  answer(ONE)
+  let _ = azure.vault_at(s, "{HOST}/")?.get("database")
+  for bad in ["https://montreal-shop.vault.azure.net.evil.example", "https://evilvault.azure.net", "https://evil.example", "https://montreal-shop.vault.usgovcloudapi.net"] {
+    pretend.assert_has(pretend.failure(azure.vault_at(s, bad)), "Forbidden: azure: ")
+  }
+  pretend.assert_has(pretend.failure(azure.vault_at(s, "http://montreal-shop.vault.azure.net")), "Invalid: ")
+  var c = pretend.quick()
+  c.cloud = azure.UsGovernment
+  let _ = azure.session_with_token("x", c)?.vault("montreal-shop")?.get("database")
+  assert_eq(http.sent()[1].url, "https://montreal-shop.vault.usgovcloudapi.net/secrets/database?api-version=7.6")
+}
+
+fn asks(header: String, tokens: shared.Number) -> fn(http.Sent) -> http.Response! {
+  fn(s) => if s.url.starts_with("https://login.microsoftonline.com/") {
+    let _ = tokens.add(1)
+    pretend.token_answer("token-{s.url.contains("99999999") ? "other" : "own"}", 3_600)
+  } else if pretend.header(s, "authorization") == "Bearer token-other" {
+    http.text(ONE)
+  } else {
+    http.text("").status(401).with_header("WWW-Authenticate", header)
+  }
+}
+
+let OTHER = "99999999-2222-3333-4444-555555555555"
+
+// The vault says which tenant it's in.
+fn test_a_vault_of_another_tenant() -> ! {
+  let _ = pretend.clean()
+  let tokens = shared.number(0)
+  let header = 'Bearer authorization="https://login.microsoftonline.com/' + OTHER + '", resource="https://vault.azure.net"'
+  http.fake_with(asks(header, tokens))
+  var c = pretend.quick()
+  c.other_tenants = [OTHER]
+  let s = azure.session_as(azure.app_with_secret(pretend.TENANT, pretend.CLIENT, pretend.SECRET)?, c)
+  let v = s.vault("montreal-shop")
+  assert_eq(v.get("database")?.name, "database")
+  assert_eq(tokens.get(), 2)
+
+  // It's remembered.
+  let _ = v.get("database")
+  assert_eq(tokens.get(), 2)
+  assert_eq(http.sent().len(), 5)
+  s.close()
+
+  // Without leave, no token of another tenant is asked for.
+  http.fake_with(asks(header, tokens))
+  let strict = azure.session_as(azure.app_with_secret(pretend.TENANT, pretend.CLIENT, pretend.SECRET)?, pretend.quick())
+  pretend.assert_has(pretend.failure(strict.vault("montreal-shop")?.get("database")), "Forbidden: ")
+  assert_eq(tokens.get(), 3)
+  strict.close()
+}
+
+// A vault that asks for a token of something else doesn't get one.
+fn test_a_vault_that_asks_for_more() -> ! {
+  let _ = pretend.clean()
+  for resource in ["https://management.azure.com", "https://graph.microsoft.com", "https://evil.example", "https://other-shop.vault.azure.net"] {
+    let tokens = shared.number(0)
+    http.fake_with(asks('Bearer authorization="https://login.microsoftonline.com/' + pretend.TENANT + '", resource="' + resource + '"', tokens))
+    let s = azure.session_as(azure.app_with_secret(pretend.TENANT, pretend.CLIENT, pretend.SECRET)?, pretend.quick())
+    pretend.assert_has(pretend.failure(s.vault("montreal-shop")?.get("database")), "Forbidden: azure: the server asked for a token of")
+    assert_eq(tokens.get(), 1)
+    s.close()
+  }
+}
+
+// Where to sign in is never the vault's to say: the secret would go there.
+fn test_a_vault_that_says_where_to_sign_in() -> ! {
+  let _ = pretend.clean()
+  let tokens = shared.number(0)
+  http.fake_with(asks('Bearer authorization="https://evil.example/' + pretend.TENANT + '", resource="https://vault.azure.net"', tokens))
+  let s = azure.session_as(azure.app_with_secret(pretend.TENANT, pretend.CLIENT, pretend.SECRET)?, pretend.quick())
+  pretend.assert_has(pretend.failure(s.vault("montreal-shop")?.get("database")), "Unauthorized: ")
+  for q in http.sent() {
+    assert(not q.url.contains("evil.example"), "nothing goes there")
+  }
+  s.close()
+}

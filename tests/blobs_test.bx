@@ -1,0 +1,673 @@
+// Containers and blobs: what each call sends, and what's read from the answers.
+
+import azure
+import base64
+import crypto
+import http
+import shared
+import tests.pretend
+import time
+
+let HOST = "https://montrealshop.blob.core.windows.net"
+
+fn blobs() -> azure.Blobs! {
+  azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())?.blobs()
+}
+
+fn menus() -> azure.Container! {
+  blobs()?.container("menus")
+}
+
+fn answer(status: Int, body: String, headers: Map[String, String]) {
+  http.fake_with(fn(_s) {
+    var r = http.bytes(body.to_bytes(), headers["Content-Type"] ?? "application/xml").status(status)
+    for name in headers.keys() {
+      r = r.with_header(name, headers[name] ?? "")
+    }
+    r
+  })
+}
+
+// The last request: its method and path, and these of its headers.
+fn last(names: List[String]) -> List[String] {
+  let all = http.sent()
+  let q = all[all.len() - 1]
+  var out = ["{q.method} {q.url.replace(HOST, "")}"]
+  out.append(names.map(fn(n) => pretend.header(q, n)))
+  out
+}
+
+fn body() -> String {
+  let all = http.sent()
+  all[all.len() - 1].body
+}
+
+let WHEN = "Fri, 26 Jun 2015 23:39:12 GMT"
+
+// ================================================================ containers
+
+fn test_a_container() -> ! {
+  let _ = pretend.clean()
+  let c = menus()
+  assert_eq(c.address(), "{HOST}/menus")
+  answer(201, "", {"ETag": "\"1\"", "Last-Modified": WHEN})
+  let made = c.create()
+  assert_eq(made.etag, "\"1\"")
+  assert_eq(last(["x-ms-blob-public-access"]), ["PUT /menus?restype=container", ""])
+  let _ = c.create_with({"City": "Laval"}, azure.PublicBlobs)
+  assert_eq(last(["x-ms-blob-public-access", "x-ms-meta-city"]), ["PUT /menus?restype=container", "blob", "Laval"])
+  assert_eq(c.ensure()?, true)
+
+  let _ = c.with_lease("id-1").set_metadata({"a": "b"})
+  assert_eq(last(["x-ms-lease-id", "x-ms-meta-a"]), ["PUT /menus?restype=container&comp=metadata", "id-1", "b"])
+  let t = time.parse("2015-06-26T23:39:12Z")
+  c.if_modified_since(t).if_unmodified_since(t).delete()
+  assert_eq(last(["if-modified-since", "if-unmodified-since"]), ["DELETE /menus?restype=container", WHEN, WHEN])
+  c.undelete("01D")
+  assert_eq(last(["x-ms-deleted-container-name", "x-ms-deleted-container-version"]), ["PUT /menus?restype=container&comp=undelete", "menus", "01D"])
+
+  answer(409, "", {"x-ms-error-code": "ContainerAlreadyExists"})
+  assert_eq(c.ensure()?, false)
+  answer(409, "", {"x-ms-error-code": "ContainerBeingDeleted"})
+  pretend.assert_has(pretend.failure(c.ensure()), "Conflict: ")
+}
+
+fn test_about_a_container() -> ! {
+  let _ = pretend.clean()
+  answer(200, "", {
+    "ETag": "\"1\"",
+    "x-ms-blob-public-access": "container",
+    "x-ms-lease-state": "leased",
+    "x-ms-meta-City": "Laval",
+    "x-ms-has-legal-hold": "true",
+    "x-ms-default-encryption-scope": "shop"
+  })
+  let p = menus()?.properties()
+  assert_eq(last([]), ["GET /menus?restype=container"])
+  assert_eq([p.public_access.text(), p.lease.text(), p.metadata["city"] ?? "", p.encryption_scope], ["container", "leased", "Laval", "shop"])
+  assert_eq([p.has_legal_hold, p.has_immutability_policy], [true, false])
+  assert_eq(menus()?.exists()?, true)
+  answer(200, "", {"x-ms-blob-public-access": "new", "x-ms-lease-state": "new"})
+  let q = menus()?.properties()
+  assert_eq([q.public_access.text(), q.lease.text()], ["", "available"])
+  answer(404, "", {})
+  assert_eq(menus()?.exists()?, false)
+  answer(403, "", {})
+  pretend.assert_has(pretend.failure(menus()?.exists()), "Forbidden: ")
+}
+
+fn test_policies() -> ! {
+  let _ = pretend.clean()
+  answer(200, "<?xml version=\"1.0\"?><SignedIdentifiers><SignedIdentifier><Id>readers</Id><AccessPolicy><Start>2026-01-01T00:00:00.0000000Z</Start><Permission>rl</Permission></AccessPolicy></SignedIdentifier></SignedIdentifiers>", {})
+  let all = menus()?.policies()
+  assert_eq([all[0].name, all[0].letters], ["readers", "rl"])
+  assert_eq(last([]), ["GET /menus?restype=container&comp=acl"])
+
+  let ends = time.parse("2027-01-01T00:00:00Z")
+  let _ = menus()?.set_policies([azure.Policy("readers", [azure.CanList, azure.CanRead], ends: ends)], azure.Private)
+  assert_eq(last(["content-type"]), ["PUT /menus?restype=container&comp=acl", "application/xml"])
+  pretend.assert_has(body(), "<Id>readers</Id><AccessPolicy><Expiry>2027-01-01T00:00:00Z</Expiry><Permission>rl</Permission></AccessPolicy>")
+  let _ = menus()?.set_policies([azure.Policy("none")], azure.Private)
+  pretend.assert_has(body(), "<Id>none</Id>")
+  pretend.assert_has(pretend.failure(menus()?.set_policies([azure.Policy("")], azure.Private)), "Invalid: azure: a policy's name")
+  let p = azure.Policy("a")
+  pretend.assert_has(pretend.failure(menus()?.set_policies([p, p, p, p, p, p], azure.Private)), "Invalid: azure: at most 5")
+  pretend.assert_has(pretend.failure(menus()?.set_policies([azure.Policy("a", [azure.CanProcess])], azure.Private)), "isn't a right for this kind of address")
+}
+
+fn test_names() -> ! {
+  let _ = pretend.clean()
+  for good in ["$root", "$web", "$logs", "$blobchangefeed", "a-b"] {
+    let _ = blobs()?.container(good) catch _ { continue }
+  }
+  for bad in ["", "ab", "Menus", "a--b", "$other", "../other", "menus/x", "menus?x"] {
+    pretend.assert_has(pretend.failure(blobs()?.container(bad)), "Invalid: azure: a container's name")
+  }
+  // A name that would lead to another container.
+  for bad in ["", "..", "../orders/x", "a/./b", "a/..", "a\\..\\b", "a".repeat(4_097)] {
+    pretend.assert_has(pretend.failure(menus()?.blob(bad)), "Invalid: azure: a blob's name")
+  }
+  answer(200, "", {})
+  let _ = menus()?.blob("a?b#c&d%2F é+$/..x")?.properties()
+  assert_eq(last([]), ["HEAD /menus/a%3Fb%23c%26d%252F%20%C3%A9%2B%24/..x"])
+}
+
+// ================================================================ a blob
+
+fn test_conditions() -> ! {
+  let _ = pretend.clean()
+  answer(200, "", {})
+  let b = menus()?.blob("a")
+  let t = time.parse("2015-06-26T23:39:12Z")
+  b.if_match("\"1\"").if_modified_since(t).if_unmodified_since(t).if_tags("\"city\" = 'Laval'").with_lease("id-1").delete()
+  assert_eq(last(["if-match", "if-modified-since", "if-unmodified-since", "x-ms-if-tags", "x-ms-lease-id"]), ["DELETE /menus/a", "\"1\"", WHEN, WHEN, "\"city\" = 'Laval'", "id-1"])
+  let _ = b.if_new().properties()
+  assert_eq(last(["if-none-match"])[1], "*")
+  let _ = b.if_exists().properties()
+  assert_eq(last(["if-match"])[1], "*")
+
+  answer(304, "", {})
+  match b.if_none_match("\"1\"").properties() {
+    ok(_) -> panic("it hasn't changed")
+    err(e) -> assert_eq(azure.is_unchanged(e), true)
+  }
+}
+
+fn test_versions_and_snapshots() -> ! {
+  let _ = pretend.clean()
+  answer(201, "", {"x-ms-snapshot": "2026-01-02T03:04:05.1234567Z"})
+  let b = menus()?.blob("a")
+  let name = b.take_snapshot()
+  assert_eq(name, "2026-01-02T03:04:05.1234567Z")
+  let _ = b.take_snapshot_with({"why": "before"})
+  assert_eq(last(["x-ms-meta-why"]), ["PUT /menus/a?comp=snapshot", "before"])
+  let s = b.at_version("v1").at_snapshot(name)
+  s.delete_forever()
+  assert_eq(last([]), ["DELETE /menus/a?snapshot=2026-01-02T03%3A04%3A05.1234567Z&deletetype=permanent"])
+  assert_eq(s.address(), "{HOST}/menus/a?snapshot=2026-01-02T03%3A04%3A05.1234567Z")
+  let v = s.at_version("v1")
+  v.delete()
+  assert_eq(last([]), ["DELETE /menus/a?versionid=v1"])
+  assert_eq(v.address(), "{HOST}/menus/a?versionid=v1")
+  b.undelete()
+  assert_eq(last([]), ["PUT /menus/a?comp=undelete"])
+  b.delete_with_snapshots()
+  assert_eq(last(["x-ms-delete-snapshots"])[1], "include")
+  b.delete_snapshots()
+  assert_eq(last(["x-ms-delete-snapshots"])[1], "only")
+}
+
+fn test_about_a_blob() -> ! {
+  let _ = pretend.clean()
+  answer(200, "", {
+    "Content-Length": "1048576",
+    "Content-Type": "application/pdf",
+    "Content-Language": "fr-CA",
+    "Content-MD5": "sum",
+    "ETag": "\"1\"",
+    "Last-Modified": WHEN,
+    "x-ms-blob-type": "PageBlob",
+    "x-ms-access-tier": "Archive",
+    "x-ms-archive-status": "rehydrate-pending-to-hot",
+    "x-ms-lease-state": "leased",
+    "x-ms-copy-id": "c",
+    "x-ms-copy-status": "pending",
+    "x-ms-copy-progress": "10/20",
+    "x-ms-copy-source": "https://other.example/a?sig=hush",
+    "x-ms-immutability-policy-until-date": WHEN,
+    "x-ms-immutability-policy-mode": "locked",
+    "x-ms-legal-hold": "true",
+    "x-ms-tag-count": "2",
+    "x-ms-version-id": "v1",
+    "x-ms-is-current-version": "true",
+    "x-ms-blob-sequence-number": "7",
+    "x-ms-meta-City": "Laval"
+  })
+  let p = menus()?.blob("a")?.properties()
+  assert_eq([p.size, p.tag_count, p.sequence, p.copy.done, p.copy.total], [1_048_576, 2, 7, 10, 20])
+  assert_eq([p.etag, p.kind.text(), p.tier_text, p.archive_state, p.lease.text(), p.keep_mode, p.version], ["\"1\"", "PageBlob", "Archive", "rehydrate-pending-to-hot", "leased", "locked", "v1"])
+  assert_eq([p.content.type, p.content.language, p.content.md5, p.metadata["city"] ?? "", p.copy.source], ["application/pdf", "fr-CA", "sum", "Laval", "https://other.example/a"])
+  assert_eq((p.tier ?? azure.Hot).text(), "Archive")
+  assert_eq([p.legal_hold, p.is_current, p.sealed], [true, true, false])
+  assert_eq(menus()?.blob("a")?.exists()?, true)
+  assert_eq(menus()?.blob("a")?.copy_state()?.state, "pending")
+
+  // Words that this version doesn't know are no failure.
+  answer(200, "", {"x-ms-access-tier": "Frozen", "x-ms-blob-type": "x", "x-ms-lease-state": "x"})
+  let q = menus()?.blob("a")?.properties()
+  assert_eq([q.tier_text, q.kind.text(), q.lease.text()], ["Frozen", "BlockBlob", "available"])
+  assert_eq(q.tier, none)
+  answer(404, "", {"x-ms-error-code": "BlobNotFound"})
+  assert_eq(menus()?.blob("a")?.exists()?, false)
+  answer(403, "", {})
+  pretend.assert_has(pretend.failure(menus()?.blob("a")?.exists()), "Forbidden: ")
+}
+
+fn test_changing_a_blob() -> ! {
+  let _ = pretend.clean()
+  answer(200, "", {"ETag": "\"2\""})
+  let b = menus()?.blob("a")
+  let _ = b.set_content(azure.Content("application/pdf", "gzip", "fr-CA", "inline", "no-cache", "sum"))
+  assert_eq(last(["x-ms-blob-content-type", "x-ms-blob-content-encoding", "x-ms-blob-content-language", "x-ms-blob-content-disposition", "x-ms-blob-cache-control", "x-ms-blob-content-md5"]), ["PUT /menus/a?comp=properties", "application/pdf", "gzip", "fr-CA", "inline", "no-cache", "sum"])
+  assert_eq(b.set_metadata({"City": "Laval"})?.etag, "\"2\"")
+  assert_eq(last(["x-ms-meta-city"]), ["PUT /menus/a?comp=metadata", "Laval"])
+  b.set_tier(azure.Cold)
+  assert_eq(last(["x-ms-access-tier", "x-ms-rehydrate-priority"]), ["PUT /menus/a?comp=tier", "Cold", "Standard"])
+  b.set_tier_with(azure.Hot, azure.High)
+  assert_eq(last(["x-ms-access-tier", "x-ms-rehydrate-priority"]), ["PUT /menus/a?comp=tier", "Hot", "High"])
+  b.expire_in(60)
+  assert_eq(last(["x-ms-expiry-option", "x-ms-expiry-time"]), ["PUT /menus/a?comp=expiry", "RelativeToNow", "60000"])
+  b.expire_in(0)
+  assert_eq(last(["x-ms-expiry-option", "x-ms-expiry-time"])[1], "NeverExpire")
+  b.keep_until(time.parse("2015-06-26T23:39:12Z")?, true)
+  assert_eq(last(["x-ms-immutability-policy-until-date", "x-ms-immutability-policy-mode"]), ["PUT /menus/a?comp=immutabilityPolicies", WHEN, "locked"])
+  b.stop_keeping()
+  assert_eq(last([]), ["DELETE /menus/a?comp=immutabilityPolicies"])
+  b.set_legal_hold(true)
+  assert_eq(last(["x-ms-legal-hold"]), ["PUT /menus/a?comp=legalhold", "true"])
+}
+
+// Metadata and tags become headers: nothing in them makes another one.
+fn test_metadata_and_tags() -> ! {
+  let _ = pretend.clean()
+  answer(200, "<?xml version=\"1.0\"?><Tags><TagSet><Tag><Key>city</Key><Value>Laval &amp; co</Value></Tag><Tag><Key>b</Key></Tag></TagSet></Tags>", {})
+  let b = menus()?.blob("a")
+  let tags = b.tags()
+  assert_eq([tags["city"] ?? "", tags["b"] ?? "?"], ["Laval & co", ""])
+  assert_eq(last([]), ["GET /menus/a?comp=tags"])
+  b.set_tags({"city": "Laval QC", "year": "2026"})
+  assert_eq(last([]), ["PUT /menus/a?comp=tags"])
+  pretend.assert_has(body(), "<Tag><Key>city</Key><Value>Laval QC</Value></Tag><Tag><Key>year</Key>")
+
+  for bad in ["a-b", "1a", "é", "a b", "a:b", "a\r\nx"] {
+    pretend.assert_has(pretend.failure(b.set_metadata({bad: "x"})), "Invalid: azure: the metadata name")
+  }
+  pretend.assert_has(pretend.failure(b.set_metadata({"": "x"})), "Invalid: azure: a metadata name is empty")
+  for bad in ["é", "a\r\nX-Evil: 1", "\u{0}"] {
+    pretend.assert_has(pretend.failure(b.set_metadata({"a": bad})), "other than plain ASCII")
+  }
+  for bad in [{"": "x"}, {"a".repeat(129): "x"}, {"a": "x".repeat(257)}] {
+    pretend.assert_has(pretend.failure_of(b.set_tags(bad)), "Invalid: azure: a tag's name")
+  }
+  for bad in [{"é": "x"}, {"a": "x&y"}, {"a": "x\n"}] {
+    pretend.assert_has(pretend.failure_of(b.set_tags(bad)), "Invalid: azure: a tag has letters")
+  }
+  var many: Map[String, String] = {}
+  for i in 0..11 {
+    many["t{i}"] = ""
+  }
+  pretend.assert_has(pretend.failure_of(b.set_tags(many)), "Invalid: azure: a blob has at most 10 tags")
+
+  answer(200, "<Other/>", {})
+  pretend.assert_has(pretend.failure(b.tags()), "the answer has Other instead of Tags")
+  answer(200, "nothing", {})
+  pretend.assert_has(pretend.failure(b.tags()), "the answer isn't the XML that was expected")
+}
+
+fn test_a_key_of_your_own() -> ! {
+  let _ = pretend.clean()
+  answer(200, "", {})
+  let k = crypto.random_bytes(32)
+  let b = menus()?.blob("a")?.with_own_key(k)
+  let _ = b.properties()
+  let h = last(["x-ms-encryption-key", "x-ms-encryption-key-sha256", "x-ms-encryption-algorithm"])
+  assert_eq(h.slice(1, 4), [base64.encode(k), base64.encode(crypto.sha256(k)), "AES256"])
+  let _ = b.put_text("x")
+  assert_eq(last(["x-ms-encryption-key"])[1], base64.encode(k))
+
+  // A server that says the key back: it isn't in the failure.
+  answer(400, "<Error><Code>X</Code><Message>bad {base64.encode(k)}</Message></Error>", {})
+  pretend.assert_has(pretend.failure(b.properties()), "bad [hidden]")
+  pretend.assert_has(pretend.failure(menus()?.blob("a")?.with_own_key(crypto.random_bytes(16))), "has 32 bytes")
+  let local = azure.connect("UseDevelopmentStorage=true", pretend.quick())?.blobs().container("menus")?.blob("a")
+  pretend.assert_has(pretend.failure(local.with_own_key(k)), "goes only with https")
+
+  answer(200, "", {})
+  let scoped = menus()?.blob("a")?.with_scope("shop")
+  let _ = scoped.put_text("x")
+  assert_eq(last(["x-ms-encryption-scope"])[1], "shop")
+  let _ = scoped.properties()
+  assert_eq(last(["x-ms-encryption-scope"])[1], "")
+}
+
+fn test_leases() -> ! {
+  let _ = pretend.clean()
+  answer(201, "", {"x-ms-lease-id": "given"})
+  let b = menus()?.blob("a")
+  let l = b.if_match("\"1\"").take_lease(30)
+  assert_eq(l.id, "given")
+  let h = last(["x-ms-lease-action", "x-ms-lease-duration", "if-match"])
+  assert_eq(h, ["PUT /menus/a?comp=lease", "acquire", "30", "\"1\""])
+  assert_eq(last(["x-ms-proposed-lease-id"])[1].len(), 36)
+  l.renew()
+  assert_eq(last(["x-ms-lease-action", "x-ms-lease-id"]).slice(1, 3), ["renew", "given"])
+  let other = l.change()
+  assert_eq(last(["x-ms-lease-action", "x-ms-lease-id", "x-ms-proposed-lease-id"]).slice(1, 4), ["change", "given", other.id])
+  other.release()
+  assert_eq(last(["x-ms-lease-action", "x-ms-lease-id"]).slice(1, 3), ["release", other.id])
+  b.lease("known").renew()
+  assert_eq(last(["x-ms-lease-id"])[1], "known")
+
+  answer(202, "", {"x-ms-lease-time": "12"})
+  assert_eq(b.break_lease(20)?, 12)
+  assert_eq(last(["x-ms-lease-action", "x-ms-lease-break-period"]).slice(1, 3), ["break", "20"])
+  let c = menus()
+  let forever = c.take_lease(0)
+  assert_eq(forever.id.len(), 36)
+  assert_eq(last(["x-ms-lease-duration"]), ["PUT /menus?restype=container&comp=lease", "-1"])
+  c.lease("x").release()
+  assert_eq(c.break_lease(0)?, 12)
+  for n in [1, 14, 61, -1] {
+    pretend.assert_has(pretend.failure(b.take_lease(n)), "Invalid: azure: a lease lasts 15 to 60 seconds")
+  }
+  for n in [-1, 61] {
+    pretend.assert_has(pretend.failure(b.break_lease(n)), "Invalid: azure: a lease can go on")
+  }
+}
+
+// ================================================================ lists
+
+fn list_of(names: String, next: String) -> http.Response {
+  http.text("<?xml version=\"1.0\"?><EnumerationResults><Blobs>{names}</Blobs><NextMarker>{next}</NextMarker></EnumerationResults>")
+}
+
+fn test_lists() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => s.url.contains("marker=m1") ? list_of("<Blob><Name Encoded=\"true\">a%EF%BF%BE</Name><Deleted>true</Deleted></Blob>", "") : list_of("<BlobPrefix><Name>2026/12/</Name></BlobPrefix><Blob><Name>2026/été.pdf</Name><Snapshot>s1</Snapshot><VersionId>v1</VersionId><IsCurrentVersion>true</IsCurrentVersion><Properties><Content-Length>7</Content-Length><Content-Type>application/pdf</Content-Type><BlobType>BlockBlob</BlobType><AccessTier>Hot</AccessTier><LeaseState>leased</LeaseState><Last-Modified>{WHEN}</Last-Modified><CopyProgress>1/2</CopyProgress><TagCount>1</TagCount></Properties><Metadata><City>Laval</City></Metadata><Tags><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tags></Blob>", "m1"))
+  var pages = menus()?.list().prefix("2026/").by_folder().from_name("2026/a").include([azure.WithMetadata, azure.WithTags]).page_size(2)
+  let p = pages.next() ?? panic("a page")
+  assert_eq(last([]), ["GET /menus?restype=container&comp=list&prefix=2026%2F&delimiter=%2F&startFrom=2026%2Fa&include=metadata%2Ctags&maxresults=2"])
+  assert_eq(p.folders, ["2026/12/"])
+  let b = p.blobs[0]
+  assert_eq([b.name, b.snapshot, b.tags["a"] ?? "", b.properties.metadata["city"] ?? "", b.properties.version], ["2026/été.pdf", "s1", "b", "Laval", "v1"])
+  assert_eq([b.properties.size, b.properties.copy.total, b.properties.tag_count], [7, 2, 1])
+  assert_eq([b.deleted, b.properties.is_current], [false, true])
+  assert_eq(pages.mark(), "m1")
+  let q = pages.next() ?? panic("a page")
+  assert_eq([q.blobs[0].name, "{q.blobs[0].deleted}"], ["a\u{fffe}", "true"])
+  assert_eq(pages.next()?, none)
+  assert_eq(menus()?.list().starting_at("m1").first(5)?.len(), 1)
+  assert_eq(menus()?.list().first(1)?.len(), 1)
+  assert_eq(menus()?.list().first(0)?.len(), 0)
+  assert_eq(menus()?.list().first(6_000)?.len(), 2)
+  var small = menus()?.list().page_size(0)
+  let _ = small.next()
+  assert_eq(last([])[0].ends_with("maxresults=1"), true)
+  var large = menus()?.list().page_size(9_000)
+  let _ = large.next()
+  assert_eq(last([])[0].ends_with("maxresults=5000"), true)
+
+  // A name that isn't there, and an answer without a list.
+  answer(200, "<EnumerationResults><Blobs><Blob/></Blobs></EnumerationResults>", {})
+  assert_eq(menus()?.list().first(5)?[0].name, "")
+  answer(200, "<EnumerationResults/>", {})
+  assert_eq(menus()?.list().first(5)?.len(), 0)
+}
+
+fn test_lists_without_end() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => list_of("", "same"))
+  pretend.assert_has(pretend.failure(menus()?.list().first(5)), "the list goes round")
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => list_of("", "m{count.add(1)}"))
+  pretend.assert_has(pretend.failure(menus()?.list().at_most(3).first(5)), "more than 3 pages")
+  assert_eq(http.sent().len(), 3)
+
+  // Something as deep as it wants.
+  http.fake_with(fn(_s) => http.text("<EnumerationResults>" + "<a>".repeat(1_000)))
+  pretend.assert_has(pretend.failure(menus()?.list().first(5)), "the answer isn't the XML that was expected")
+}
+
+fn test_containers() -> ! {
+  let _ = pretend.clean()
+  answer(200, "<EnumerationResults><Containers><Container><Name>menus</Name><Deleted>true</Deleted><Version>01D</Version><Properties><Etag>1</Etag><Last-Modified>{WHEN}</Last-Modified><PublicAccess>blob</PublicAccess><LeaseState>leased</LeaseState></Properties><Metadata><a>b</a></Metadata></Container><Container/></Containers><NextMarker>m1</NextMarker></EnumerationResults>", {})
+  var pages = blobs()?.containers().prefix("m").with_metadata().include_deleted().include_system().page_size(10).starting_at("m0").at_most(7)
+  let all = pages.next() ?? panic("a page")
+  assert_eq(last([]), ["GET /?comp=list&prefix=m&maxresults=10&include=metadata%2Cdeleted%2Csystem&marker=m0"])
+  assert_eq([all[0].name, all[0].version, all[0].public_access.text(), all[0].lease.text(), all[0].metadata["a"] ?? ""], ["menus", "01D", "blob", "leased", "b"])
+  assert_eq([all[0].deleted, all[1].deleted], [true, false])
+  assert_eq(pages.mark(), "m1")
+  answer(200, "<EnumerationResults/>", {})
+  assert_eq((pages.next()? ?? []).len(), 0)
+  assert_eq(pages.next()?, none)
+}
+
+fn test_by_tags() -> ! {
+  let _ = pretend.clean()
+  answer(200, "<EnumerationResults><Blobs><Blob><Name>a</Name><ContainerName>menus</ContainerName><Tags><TagSet><Tag><Key>city</Key><Value>Laval</Value></Tag></TagSet></Tags></Blob></Blobs><NextMarker/></EnumerationResults>", {})
+  var found = blobs()?.find_by_tags("\"city\" = 'Laval'").page_size(5).starting_at("m0").at_most(3)
+  let all = found.next() ?? panic("a page")
+  assert_eq(last([]), ["GET /?comp=blobs&where=%22city%22%20%3D%20%27Laval%27&maxresults=5&marker=m0"])
+  assert_eq([all[0].container, all[0].name, all[0].tags["city"] ?? ""], ["menus", "a", "Laval"])
+  assert_eq(found.mark(), "")
+  assert_eq(found.next()?, none)
+  answer(200, "<EnumerationResults/>", {})
+  var nothing = blobs()?.find_by_tags("x")
+  assert_eq((nothing.next()? ?? []).len(), 0)
+}
+
+// ================================================================ other kinds of blobs
+
+fn test_blocks_by_hand() -> ! {
+  let _ = pretend.clean()
+  answer(201, "", {})
+  let b = menus()?.blob("a")
+  let k = b.blocks()
+  k.stage("part-001", "abc".to_bytes())
+  assert_eq(last(["content-md5"]), ["PUT /menus/a?comp=block&blockid=cGFydC0wMDE%3D", base64.encode(crypto.md5("abc".to_bytes()))])
+  k.stage_address("part-002", "https://other.blob.core.windows.net/x/y?sig=hush", 10, 5)
+  assert_eq(last(["x-ms-copy-source", "x-ms-source-range"]).slice(1, 3), ["https://other.blob.core.windows.net/x/y?sig=hush", "bytes=10-14"])
+  let _ = b.upload().commit(["part-001", "part-002"])
+  pretend.assert_has(body(), "<Latest>cGFydC0wMDE=</Latest><Latest>cGFydC0wMDI=</Latest>")
+  for bad in ["", "a".repeat(65)] {
+    pretend.assert_has(pretend.failure_of(k.stage(bad, "a".to_bytes())), "Invalid: azure: a block's id")
+    pretend.assert_has(pretend.failure_of(k.stage_address(bad, "https://a.example", 0, 1)), "Invalid: azure: a block's id")
+  }
+  answer(200, "<BlockList><CommittedBlocks><Block><Name>cGFydC0wMDE=</Name><Size>3</Size></Block></CommittedBlocks><UncommittedBlocks><Block><Name>//8=</Name><Size>4</Size></Block></UncommittedBlocks></BlockList>", {})
+  let all = k.list()
+  assert_eq(last([]), ["GET /menus/a?comp=blocklist&blocklisttype=all"])
+  assert_eq(all.map(fn(o) => "{o.id} {o.size} {o.committed}"), ["part-001 3 true", "//8= 4 false"])
+  answer(200, "<BlockList/>", {})
+  assert_eq(k.list()?.len(), 0)
+}
+
+fn test_appending() -> ! {
+  let _ = pretend.clean()
+  answer(201, "", {"ETag": "\"1\"", "x-ms-blob-append-offset": "20", "x-ms-blob-committed-block-count": "3"})
+  let b = menus()?.blob("log")
+  let a = b.if_new().appending()
+  assert_eq(a.create()?.etag, "\"1\"")
+  assert_eq(last(["x-ms-blob-type", "if-none-match", "x-ms-tags"]), ["PUT /menus/log", "AppendBlob", "*", ""])
+  let _ = a.create_with(azure.Content("text/plain"), {"a": "b"}, {"c": "d"})
+  assert_eq(last(["x-ms-blob-content-type", "x-ms-meta-a", "x-ms-tags"]).slice(1, 4), ["text/plain", "b", "c=d"])
+  let log = b.appending().at_most(1_000)
+  let got = log.append("commande 1042\n".to_bytes())
+  assert_eq([got.at, got.blocks], [20, 3])
+  assert_eq(last(["x-ms-blob-condition-maxsize", "x-ms-blob-condition-appendpos"]), ["PUT /menus/log?comp=appendblock", "1000", ""])
+  let _ = log.append_at(20, "x".to_bytes())
+  assert_eq(last(["x-ms-blob-condition-appendpos"])[1], "20")
+  let _ = log.append_address("https://other.example/x", 0, 9)
+  assert_eq(last(["x-ms-source-range"])[1], "bytes=0-8")
+  let _ = log.seal()
+  assert_eq(last([]), ["PUT /menus/log?comp=seal"])
+
+  // Twice isn't once.
+  answer(503, "", {})
+  let c = menus()?.blob("log")?.appending()
+  pretend.assert_has(pretend.failure(c.append("x".to_bytes())), "Unavailable: ")
+  assert_eq(http.sent().len(), 1)
+  pretend.assert_has(pretend.failure(c.append_at(0, "x".to_bytes())), "Unavailable: ")
+  assert_eq(http.sent().len(), 6)
+}
+
+fn test_paging() -> ! {
+  let _ = pretend.clean()
+  answer(201, "", {"ETag": "\"1\""})
+  let b = menus()?.blob("disk")
+  let p = b.paging()
+  let _ = p.create(1_024)
+  assert_eq(last(["x-ms-blob-type", "x-ms-blob-content-length", "x-ms-tags"]), ["PUT /menus/disk", "PageBlob", "1024", ""])
+  let _ = p.create_with(512, azure.Content("a/b"), {"a": "b"}, {"c": "d"})
+  assert_eq(last(["x-ms-blob-content-type", "x-ms-meta-a", "x-ms-tags"]).slice(1, 4), ["a/b", "b", "c=d"])
+  let _ = p.if_sequence_below(5).if_sequence_at_most(4).if_sequence_is(3).write(512, crypto.random_bytes(1_024))
+  assert_eq(last(["x-ms-range", "x-ms-page-write", "x-ms-if-sequence-number-lt", "x-ms-if-sequence-number-le", "x-ms-if-sequence-number-eq"]), ["PUT /menus/disk?comp=page", "bytes=512-1535", "update", "5", "4", "3"])
+  let _ = p.write_address(0, "https://other.example/x", 512, 512)
+  assert_eq(last(["x-ms-source-range", "x-ms-range"]).slice(1, 3), ["bytes=512-1023", "bytes=0-511"])
+  let _ = p.clear(0, 512)
+  assert_eq(last(["x-ms-page-write"])[1], "clear")
+  let _ = p.resize(2_048)
+  assert_eq(last(["x-ms-blob-content-length"]), ["PUT /menus/disk?comp=properties", "2048"])
+  let _ = p.set_sequence(9)
+  assert_eq(last(["x-ms-sequence-number-action", "x-ms-blob-sequence-number"]).slice(1, 3), ["update", "9"])
+  let _ = p.next_sequence()
+  assert_eq(last(["x-ms-sequence-number-action"])[1], "increment")
+  let c = p.copy_changes_from("https://other.example/disk?snapshot=s1")
+  assert_eq(last([]), ["PUT /menus/disk?comp=incrementalcopy"])
+  assert_eq(c.state, "success")
+
+  let page = crypto.random_bytes(512)
+  pretend.assert_has(pretend.failure(p.create(100)), "Invalid: azure: the size is a multiple of 512, not 100")
+  pretend.assert_has(pretend.failure(p.resize(-512)), "Invalid: azure: the size")
+  pretend.assert_has(pretend.failure(p.write(1, page)), "Invalid: azure: the first byte")
+  pretend.assert_has(pretend.failure(p.write(0, "abc".to_bytes())), "Invalid: azure: the number of bytes")
+  pretend.assert_has(pretend.failure(p.write(0, "".to_bytes())), "at least one")
+
+  http.fake_with(fn(s) => http.text(s.url.contains("marker") ? "<PageList><ClearRange><Start>512</Start><End>1023</End></ClearRange></PageList>" : "<PageList><PageRange><Start>0</Start><End>511</End></PageRange><NextMarker>m</NextMarker></PageList>"))
+  assert_eq(p.ranges()?.map(fn(r) => "{r.first}-{r.last} {r.cleared}"), ["0-511 false", "512-1023 true"])
+  let _ = p.changes_since("s1")
+  assert_eq(last([]), ["GET /menus/disk?comp=pagelist&prevsnapshot=s1&marker=m"])
+}
+
+// ================================================================ copies
+
+fn test_copies() -> ! {
+  let _ = pretend.clean()
+  answer(202, "", {"x-ms-copy-id": "c1", "x-ms-copy-status": "pending"})
+  let b = menus()?.blob("copy")
+  let t = time.parse("2015-06-26T23:39:12Z")
+  let source = "https://other.blob.core.windows.net/x/y?sig=hush"
+  let c = b.if_new().copy_from(source).metadata({"a": "b"}).tags({"c": "d"}).tier(azure.Cool).hurry(azure.High).if_source_match("\"1\"").if_source_modified_since(t).if_source_unmodified_since(t).start()
+  assert_eq([c.id, c.state], ["c1", "pending"])
+  assert_eq(last(["x-ms-copy-source", "x-ms-meta-a", "x-ms-tags", "x-ms-access-tier", "x-ms-rehydrate-priority", "x-ms-source-if-match", "x-ms-source-if-modified-since", "x-ms-source-if-unmodified-since", "if-none-match", "x-ms-requires-sync"]), ["PUT /menus/copy", source, "b", "c=d", "Cool", "High", "\"1\"", WHEN, WHEN, "*", ""])
+  let _ = b.copy_from(source).now()
+  assert_eq(last(["x-ms-requires-sync"])[1], "true")
+  b.stop_copy("c1")
+  assert_eq(last(["x-ms-copy-action"]), ["PUT /menus/copy?comp=copy&copyid=c1", "abort"])
+
+  // The same account: its key opens both. Another one: an address that's signed.
+  let _ = b.copy_of(menus()?.blob("a")?)?.start()
+  assert_eq(last(["x-ms-copy-source"])[1], "{HOST}/menus/a")
+  let laval = azure.storage_with_key("lavalshop", pretend.KEY, pretend.quick())?.blobs().container("menus")?.blob("a")
+  let _ = b.copy_of(laval)?.start()
+  pretend.assert_has(last(["x-ms-copy-source"])[1], "https://lavalshop.blob.core.windows.net/menus/a?")
+  pretend.assert_has(last(["x-ms-copy-source"])[1], "sp=r&")
+  let open = azure.blob_at("https://montrealshop.blob.core.windows.net/menus/a", pretend.quick())
+  let _ = open.copy_of(menus()?.blob("a")?)?.start()
+  assert_eq(last(["x-ms-copy-source"])[1], "{HOST}/menus/a")
+
+  // What opens the source isn't in a failure.
+  answer(400, "<Error><Code>X</Code><Message>no {source}</Message></Error>", {})
+  pretend.assert_lacks(pretend.failure(b.copy_from(source).start()), "hush")
+  pretend.assert_has(pretend.failure(b.copy_from("http://other.example/x").start()), "Invalid: azure: ")
+}
+
+fn test_waiting_for_a_copy() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => http.text("").with_header("x-ms-copy-id", "c1").with_header("x-ms-copy-status", count.add(1) == 1 ? "pending" : "success"))
+  assert_eq(menus()?.blob("a")?.wait_for_copy(600)?.state, "success")
+  answer(200, "", {"x-ms-copy-status": "failed", "x-ms-copy-status-description": "404 the source"})
+  pretend.assert_has(pretend.failure(menus()?.blob("a")?.wait_for_copy(10)), "Failed: azure: a: the copy ended as failed: 404 the source")
+  answer(200, "", {"x-ms-copy-status": "pending", "x-ms-copy-progress": "1/9"})
+  pretend.assert_has(pretend.failure(menus()?.blob("a")?.wait_for_copy(10)), "Unavailable: azure: a: still copying after 10 ms (1 of 9 bytes)")
+  answer(200, "", {})
+  pretend.assert_has(pretend.failure(menus()?.blob("a")?.wait_for_copy(10)), "Invalid: azure: a isn't a copy")
+}
+
+// ================================================================ many at once
+
+fn part(i: Int, status: String, headers: String, text: String) -> String {
+  "--batchresponse_1\r\nContent-Type: application/http\r\nContent-ID: {i}\r\n\r\nHTTP/1.1 {status}\r\n{headers}\r\n{text}\r\n"
+}
+
+fn test_a_batch() -> ! {
+  let _ = pretend.clean()
+  let c = menus()
+  let all = [c.blob("a")?, c.blob("été")?, c.blob("c")?]
+  let answers = part(2, "202 Accepted", "x-ms-request-id: r\r\n", "") + part(0, "404 Not Found", "x-ms-error-code: BlobNotFound\r\nx-ms-request-id: r-9\r\n", "<?xml version=\"1.0\"?><Error><Code>BlobNotFound</Code><Message>nothing there</Message></Error>") + "--batchresponse_1--\r\n"
+  answer(202, answers, {"Content-Type": "multipart/mixed; boundary=batchresponse_1"})
+  let got = blobs()?.delete_all(all)
+  assert_eq(got.map(fn(o) => o.name), ["a", "été", "c"])
+  let said = got.map(fn(o) => match o.failure {
+    some(e) -> "{pretend.kind_of(e)}: {e.message}"
+    none -> "worked"
+  })
+  assert_eq(said[0], "NotFound: azure: montrealshop.blob.core.windows.net: a: nothing there [BlobNotFound]")
+  pretend.assert_has(said[1], "the answer doesn't say what became of it")
+  assert_eq(said[2], "worked")
+
+  let q = body()
+  assert_eq(last([]), ["POST /?comp=batch"])
+  let boundary = last(["content-type"])[1].replace("multipart/mixed; boundary=", "")
+  pretend.assert_has(q, "--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\nContent-ID: 1\r\n\r\nDELETE /menus/%C3%A9t%C3%A9 HTTP/1.1\r\n")
+  pretend.assert_has(q, "x-ms-delete-snapshots: include\r\n")
+  pretend.assert_has(q.lower(), "authorization: sharedkey montrealshop:")
+  assert_eq(q.ends_with("--{boundary}--\r\n"), true)
+
+  let _ = blobs()?.set_tier_of_all(all, azure.Cool)
+  pretend.assert_has(body(), "PUT /menus/a?comp=tier HTTP/1.1\r\n")
+  pretend.assert_has(body(), "x-ms-access-tier: Cool\r\n")
+}
+
+fn test_a_batch_that_isnt() -> ! {
+  let _ = pretend.clean()
+  assert_eq(blobs()?.delete_all([])?.len(), 0)
+  let a = menus()?.blob("a")
+  var many: List[azure.Blob] = []
+  for _ in 0..257 {
+    many.push(a)
+  }
+  pretend.assert_has(pretend.failure(blobs()?.delete_all(many)), "Invalid: azure: at most 256 blobs in one request, not 257")
+  assert_eq(http.sent().len(), 0)
+  answer(202, "x", {"Content-Type": "text/plain"})
+  pretend.assert_has(pretend.failure(blobs()?.delete_all([a])), "the answer to a batch isn't one")
+
+  // One failure for all of it, and numbers that nobody asked for.
+  let kind = {"Content-Type": "multipart/mixed; boundary=\"batchresponse_1\""}
+  answer(202, "--batchresponse_1\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 400 Bad\r\n\r\n<Error><Code>InvalidInput</Code></Error>\r\n--batchresponse_1--", kind)
+  pretend.assert_has(pretend.failure(blobs()?.delete_all([a])), "Invalid: azure: montrealshop.blob.core.windows.net: status 400 [InvalidInput]")
+  answer(202, part(7, "202 Accepted", "", "") + part(-1, "202 Accepted", "", ""), kind)
+  match blobs()?.delete_all([a])?[0].failure {
+    some(e) -> pretend.assert_has(e.message, "the answer doesn't say what became of it")
+    none -> panic("nobody said that it worked")
+  }
+}
+
+// ================================================================ the account
+
+fn test_the_account() -> ! {
+  let _ = pretend.clean()
+  answer(200, "", {"x-ms-sku-name": "Standard_LRS", "x-ms-account-kind": "StorageV2", "x-ms-is-hns-enabled": "true"})
+  let info = blobs()?.info()
+  assert_eq([info.kind_of_copies, info.kind, "{info.has_folders}"], ["Standard_LRS", "StorageV2", "true"])
+  assert_eq(last([]), ["GET /?restype=account&comp=properties"])
+
+  answer(200, "<StorageServiceProperties><Logging><Version>1.0</Version><Read>true</Read><Write>false</Write><Delete>true</Delete><RetentionPolicy><Enabled>true</Enabled><Days>7</Days></RetentionPolicy></Logging><HourMetrics><Enabled>true</Enabled><RetentionPolicy><Enabled>false</Enabled></RetentionPolicy></HourMetrics><Cors><CorsRule><AllowedOrigins>https://a.example,https://b.example</AllowedOrigins><AllowedMethods>GET</AllowedMethods><AllowedHeaders/><MaxAgeInSeconds>60</MaxAgeInSeconds></CorsRule></Cors><DeleteRetentionPolicy><Enabled>true</Enabled><Days>30</Days></DeleteRetentionPolicy><StaticWebsite><Enabled>true</Enabled><IndexDocument>index.html</IndexDocument></StaticWebsite></StorageServiceProperties>", {})
+  let s = blobs()?.settings()
+  assert_eq(last([]), ["GET /?restype=service&comp=properties"])
+  let cors = s.cors ?? []
+  assert_eq(cors[0].origins, ["https://a.example", "https://b.example"])
+  assert_eq([cors[0].max_age_seconds, cors[0].allowed_headers.len()], [60, 0])
+  assert_eq([s.keep_deleted_days ?? -1, s.hour_metrics_days ?? -1, s.minute_metrics_days ?? -1], [30, 0, -1])
+  assert_eq((s.logging ?? azure.Logging()).days, 7)
+  assert_eq((s.website ?? azure.WebSite()).index, "index.html")
+
+  // What was read goes back as it was.
+  blobs()?.set_settings(s)
+  assert_eq(last([]), ["PUT /?restype=service&comp=properties"])
+  for word in ["<Logging><Version>1.0</Version><Delete>true</Delete><Read>true</Read><Write>false</Write><RetentionPolicy><Enabled>true</Enabled><Days>7</Days></RetentionPolicy></Logging>", "<HourMetrics><Version>1.0</Version><Enabled>false</Enabled>", "<AllowedOrigins>https://a.example,https://b.example</AllowedOrigins>", "<DeleteRetentionPolicy><Enabled>true</Enabled><Days>30</Days></DeleteRetentionPolicy>", "<StaticWebsite><Enabled>true</Enabled><IndexDocument>index.html</IndexDocument></StaticWebsite>"] {
+    pretend.assert_has(body(), word)
+  }
+  pretend.assert_lacks(body(), "MinuteMetrics")
+
+  // Only what's given is changed.
+  blobs()?.set_settings(azure.ServiceSettings(minute_metrics_days: 3, website: azure.WebSite(not_found: "404.html")))
+  pretend.assert_has(body(), "<MinuteMetrics><Version>1.0</Version><Enabled>true</Enabled><IncludeAPIs>true</IncludeAPIs><RetentionPolicy><Enabled>true</Enabled><Days>3</Days>")
+  pretend.assert_has(body(), "<ErrorDocument404Path>404.html</ErrorDocument404Path>")
+  pretend.assert_lacks(body(), "Cors")
+  answer(200, "<StorageServiceProperties/>", {})
+  assert_eq(blobs()?.settings()?.website, none)
+}
+
+fn test_the_other_region() -> ! {
+  let _ = pretend.clean()
+  answer(200, "<StorageServiceStats><GeoReplication><Status>live</Status><LastSyncTime>{WHEN}</LastSyncTime></GeoReplication></StorageServiceStats>", {})
+  assert_eq(blobs()?.statistics()?.state, "live")
+  assert_eq(http.sent()[0].url, "https://montrealshop-secondary.blob.core.windows.net/?restype=service&comp=stats")
+  let local = azure.connect("UseDevelopmentStorage=true", pretend.quick())?.blobs()
+  let _ = local.statistics()
+  pretend.assert_has(last([])[0], "http://127.0.0.1:10000/devstoreaccount1-secondary/")
+  let own = azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())?.at(azure.InBlobs, "https://files.example.qc.ca")?.blobs()
+  let _ = own.statistics()
+  pretend.assert_has(last([])[0], "https://files.example.qc.ca/")
+}

@@ -12,7 +12,6 @@ import calls.session.{Session}
 import core.addresses
 import core.clouds
 import core.kinds
-import core.settings.{Settings}
 import queues.store.{Queues}
 import storage.grants.{Grant}
 import storage.key.{StorageKey}
@@ -158,9 +157,4 @@ fn by_connection(session: Session, c: connection.Connection) -> Storage! {
 // What a session without tokens needs to know.
 fn kind_of(c: connection.Connection) -> kinds.Kind {
   c.key != "" ? kinds.AccountKey : kinds.SignedAddress
-}
-
-// For the settings of a caller that has none.
-fn usual() -> Settings {
-  Settings()
 }

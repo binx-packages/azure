@@ -1,0 +1,295 @@
+// How a storage account is opened: names, keys, connection strings, addresses with a
+// signature, tokens; and the addresses that are signed here.
+
+import azure
+import core.dates
+import http
+import shared
+import tests.pretend
+import time
+import url
+
+fn has(query: String, name: String) -> String {
+  let at = query.find("?") ?? -1
+  for p in url.pairs_in(query.slice(at + 1, query.len())) {
+    if p.name == name {
+      return p.value
+    }
+  }
+  ""
+}
+
+fn fine() {
+  http.fake_with(fn(_s) => http.text(""))
+}
+
+fn sent() -> http.Sent {
+  let all = http.sent()
+  all[all.len() - 1]
+}
+
+// ================================================================ connection strings
+
+fn ask(text: String) -> String! {
+  fine()
+  let _ = azure.connect(text, pretend.quick())?.blobs().container("menus")?.properties()
+  let q = sent()
+  let auth = pretend.header(q, "authorization")
+  "{q.url} {auth == "" ? "nobody" : auth.split(":")[0]}"
+}
+
+fn test_connection_strings() -> ! {
+  let _ = pretend.clean()
+  let k = pretend.KEY
+  assert_eq(ask("DefaultEndpointsProtocol=https;AccountName=montrealshop;AccountKey={k};EndpointSuffix=core.windows.net")?, "https://montrealshop.blob.core.windows.net/menus?restype=container SharedKey montrealshop")
+  assert_eq(ask(" accountname=montrealshop ; accountkey={k};;endpointsuffix=core.chinacloudapi.cn; ")?, "https://montrealshop.blob.core.chinacloudapi.cn/menus?restype=container SharedKey montrealshop")
+  assert_eq(ask("BlobEndpoint=https://montrealshop.blob.core.windows.net/;SharedAccessSignature=?sv=1&sig=a%2Bb")?, "https://montrealshop.blob.core.windows.net/menus?restype=container&sv=1&sig=a%2Bb nobody")
+  assert_eq(ask("BlobEndpoint=https://files.example.qc.ca")?, "https://files.example.qc.ca/menus?restype=container nobody")
+  assert_eq(ask("BlobEndpoint=https://montrealshop-secondary.blob.core.windows.net;AccountName=montrealshop;AccountKey={k}")?, "https://montrealshop-secondary.blob.core.windows.net/menus?restype=container SharedKey montrealshop")
+  assert_eq(ask("UseDevelopmentStorage=true")?, "http://127.0.0.1:10000/devstoreaccount1/menus?restype=container SharedKey devstoreaccount1")
+}
+
+fn test_connection_strings_that_arent() -> ! {
+  let _ = pretend.clean()
+  let k = pretend.KEY
+  for bad in [
+    "",
+    "nothing",
+    "=x",
+    "AccountKey={k}",
+    "DefaultEndpointsProtocol=http;AccountName=montrealshop;AccountKey={k}",
+    "DefaultEndpointsProtocol=ftp;AccountName=montrealshop;AccountKey={k}",
+    "BlobEndpoint=http://montrealshop.blob.core.windows.net;AccountName=montrealshop;AccountKey={k}",
+    "BlobEndpoint=https://x.example/?a=b;AccountName=montrealshop;AccountKey={k}",
+    "AccountName=evil.example/;AccountKey={k}",
+    "AccountName=montrealshop;AccountKey={k};EndpointSuffix=evil.example/x y",
+    "AccountName=montrealshop;AccountKey=not base64 {k}"
+  ] {
+    let said = pretend.failure(azure.connect(bad, pretend.quick()))
+    pretend.assert_has(said, "Invalid: azure: ")
+
+    // Whatever is wrong with it, the key isn't said.
+    pretend.assert_lacks(said, k)
+  }
+}
+
+fn test_another_address() -> ! {
+  let _ = pretend.clean()
+  fine()
+  let s = azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())
+  let own = s.at(azure.InBlobs, "https://files.example.qc.ca/").at(azure.InQueues, "https://queues.example.qc.ca")
+  let _ = own.blobs().container("menus")?.properties()
+  assert_eq(sent().url, "https://files.example.qc.ca/menus?restype=container")
+  let _ = own.queues().queue("commandes")?.properties()
+  assert_eq(sent().url, "https://queues.example.qc.ca/commandes?comp=metadata")
+  pretend.assert_has(pretend.failure(s.at(azure.InBlobs, "http://files.example.qc.ca")), "Invalid: azure: ")
+  pretend.assert_has(pretend.failure(s.at(azure.InBlobs, "https://files.example.qc.ca?sig=x")), "goes to azure.blob_at")
+
+  // The others, for calls of one's own.
+  let _ = s.service(azure.InTables).request(azure.Get, "/Tables").send()
+  assert_eq([sent().url, pretend.header(sent(), "accept")], ["https://montrealshop.table.core.windows.net/Tables", "application/json;odata=minimalmetadata"])
+  assert_eq(pretend.header(sent(), "authorization").starts_with("SharedKey montrealshop:"), true)
+  let _ = s.service(azure.InFiles).request(azure.Get, "/").query("comp", "list").send()
+  assert_eq(sent().url, "https://montrealshop.file.core.windows.net/?comp=list")
+}
+
+fn test_keys() -> ! {
+  let _ = pretend.clean()
+  for bad in ["", "not base64!", "   "] {
+    pretend.assert_has(pretend.failure(azure.storage_with_key("montrealshop", bad, pretend.quick())), "Invalid: azure: ")
+  }
+  for bad in ["", "Shop", "a.b", "montreal-shop", "evil.example/"] {
+    pretend.assert_has(pretend.failure(azure.storage_with_key(bad, pretend.KEY, pretend.quick())), "Invalid: azure: ")
+    pretend.assert_has(pretend.failure(azure.session_with_token("x", pretend.quick())?.storage(bad)), "Invalid: azure: a storage account's name")
+  }
+}
+
+// ================================================================ whole addresses
+
+fn test_signed_addresses_of_others() -> ! {
+  let _ = pretend.clean()
+  fine()
+  let signature = "sv=2025-11-05&sp=r&sig=a%2Bb%3D"
+  let b = azure.blob_at("https://montrealshop.blob.core.windows.net/menus/2026/carte%20%C3%A9t%C3%A9.pdf?{signature}&snapshot=s%3A1", pretend.quick())
+  assert_eq([b.container.name, b.name, b.snapshot], ["menus", "2026/carte été.pdf", "s:1"])
+  let _ = b.properties()
+  assert_eq(sent().url, "https://montrealshop.blob.core.windows.net/menus/2026/carte%20%C3%A9t%C3%A9.pdf?snapshot=s%3A1&{signature}")
+  assert_eq(pretend.header(sent(), "authorization"), "")
+  assert_eq(azure.blob_at("https://montrealshop.blob.core.windows.net/menus/a?versionid=v1", pretend.quick())?.version, "v1")
+  pretend.assert_has(pretend.failure(b.signed_address(azure.grant([azure.CanRead], 60))), "can't be signed again")
+  let nobody = azure.blob_at("https://montrealshop.blob.core.windows.net/menus/a", pretend.quick())
+  pretend.assert_has(pretend.failure(nobody.signed_address(azure.grant([azure.CanRead], 60))), "this session has neither")
+
+  let c = azure.container_at("https://montrealshop.blob.core.windows.net/menus?{signature}", pretend.quick())
+  let _ = c.blob("a")?.properties()
+  assert_eq(sent().url, "https://montrealshop.blob.core.windows.net/menus/a?{signature}")
+  let q = azure.queue_at("http://127.0.0.1:26400/devstoreaccount1/commandes?{signature}", pretend.quick())
+  let _ = q.properties()
+  assert_eq(sent().url, "http://127.0.0.1:26400/devstoreaccount1/commandes?comp=metadata&{signature}")
+  pretend.assert_has(pretend.failure(q.signed_address(azure.grant([azure.CanRead], 60))), "can't be signed again")
+  let open = azure.queue_at("https://montrealshop.queue.core.windows.net/commandes", pretend.quick())
+  pretend.assert_has(pretend.failure(open.signed_address(azure.grant([azure.CanRead], 60))), "this session has neither")
+
+  // The signature isn't in a failure, nor in what tracing hears.
+  http.fake_with(fn(s) => http.text("<Error><Code>AuthenticationFailed</Code><Message>no {s.url.replace("&", "&amp;")}</Message></Error>").status(403))
+  let said = pretend.failure(b.properties())
+  pretend.assert_has(said, "Unauthorized: ")
+  pretend.assert_lacks(said, "a%2Bb")
+
+  for bad in ["", "menus/a", "http://montrealshop.blob.core.windows.net/menus/a", "https://montrealshop.blob.core.windows.net", "https://montrealshop.blob.core.windows.net/menus", "https://montrealshop.blob.core.windows.net/menus/", "https://montrealshop.blob.core.windows.net/menus/%2E%2E/orders/x"] {
+    pretend.assert_has(pretend.failure(azure.blob_at(bad, pretend.quick())), "Invalid: azure: ")
+  }
+}
+
+// Data that ends up in a header can't make another header.
+fn test_no_headers_inside_headers() -> ! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let seen = shared.number(0)
+  let place = pretend.serve(fn(r) {
+    if (r.header("x-evil") ?? "") != "" {
+      seen.add(1)
+    }
+    http.text("")
+  })
+  let s = azure.connect("AccountName=montrealshop;AccountKey={pretend.KEY};BlobEndpoint={place}/montrealshop", pretend.quick())
+  let b = s.blobs().container("menus")?.blob("a")
+  let _ = pretend.failure(b.if_match("x\r\nX-Evil: 1").properties())
+  let _ = pretend.failure(b.with_lease("x\nX-Evil: 1").properties())
+  let _ = pretend.failure(b.upload().content_type("a/b\r\nX-Evil: 1").send("x".to_bytes()))
+  let _ = pretend.failure(b.copy_from("https://a.example/\r\nX-Evil: 1").start())
+  assert_eq(seen.get(), 0)
+}
+
+// ================================================================ addresses signed here
+
+let HOUR = 3_600
+
+fn test_what_a_signed_address_lets_do() -> ! {
+  let _ = pretend.clean()
+  let s = azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())
+  let b = s.blobs().container("menus")?.blob("été.pdf")
+  let address = b.signed_address(azure.grant([azure.CanWrite, azure.CanRead], HOUR))
+  assert_eq(address.starts_with("https://montrealshop.blob.core.windows.net/menus/%C3%A9t%C3%A9.pdf?"), true)
+  assert_eq([has(address, "sp"), has(address, "sr"), has(address, "spr"), has(address, "sv"), has(address, "st")], ["rw", "b", "https", "2025-11-05", ""])
+  let ends = time.parse(has(address, "se"))
+  let left = ends.unix() - time.now().unix()
+  assert(left > HOUR - 10 and left <= HOUR, "it ends in an hour")
+  assert_eq(has(b.at_snapshot("s1").signed_address(azure.grant([azure.CanRead], 60))?, "sr"), "bs")
+  assert_eq(has(b.at_snapshot("s1").signed_address(azure.grant([azure.CanRead], 60))?, "snapshot"), "s1")
+  assert_eq(has(b.at_version("v1").signed_address(azure.grant([azure.CanRead], 60))?, "sr"), "bv")
+  let c = s.blobs().container("menus")?.signed_address(azure.grant([azure.CanList], 60))
+  assert_eq([has(c, "sr"), has(c, "sp")], ["c", "l"])
+  let q = s.queues().queue("commandes")?.signed_address(azure.grant_by_policy("readers"))
+  assert_eq([has(q, "si"), has(q, "sp"), has(q, "se"), has(q, "sr")], ["readers", "", "", ""])
+  let http_too = b.signed_address(azure.grant([azure.CanRead], 60).over_http_too().only_from("203.0.113.5"))
+  assert_eq([has(http_too, "spr"), has(http_too, "sip")], ["https,http", "203.0.113.5"])
+
+  // The key isn't in any of them.
+  pretend.assert_lacks(address, pretend.KEY)
+}
+
+fn test_grants_that_arent() -> ! {
+  let _ = pretend.clean()
+  let s = azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())
+  let c = s.blobs().container("menus")
+  let b = c.blob("a")
+  let read = azure.grant([azure.CanRead], 60)
+  let check = fn(g: azure.Grant) => pretend.failure(b.signed_address(g))
+  pretend.assert_has(check(azure.grant([], 60)), "Invalid: azure: a signed address says what it lets do")
+  pretend.assert_has(check(azure.grant([azure.CanRead], 0)), "Invalid: azure: a signed address says")
+  pretend.assert_has(check(azure.grant([azure.CanRead], 604_801)), "longer than the 604800 that are allowed")
+  pretend.assert_has(check(azure.grant([azure.CanProcess], 60)), "isn't a right for this kind of address")
+  pretend.assert_has(check(read.only_from("a.example")), "can be only for IPv4 addresses")
+  pretend.assert_has(check(read.with_scope("a b")), "no spaces")
+  pretend.assert_has(check(read.with_scope("a".repeat(65))), "at most 64 letters")
+  pretend.assert_has(check(read.with_correlation_id("x")), "only in an address that is signed without the account's key")
+  pretend.assert_has(check(read.shown_as("a/b\nc", "")), "a line break")
+  pretend.assert_has(pretend.failure(c.blob("a\nr\n\n\nhttps")?.signed_address(read)), "a line break")
+  pretend.assert_has(pretend.failure(s.queues().queue("commandes")?.signed_address(read.with_scope("shop"))), "an encryption scope is for blobs")
+
+  var settings = pretend.quick()
+  settings.longest_grant_seconds = 0
+  let long = azure.storage_with_key("montrealshop", pretend.KEY, settings)?.blobs().container("menus")?.blob("a")?.signed_address(azure.grant([azure.CanRead], 31_536_000))
+  assert_eq(has(long, "sp"), "r")
+  settings.storage_version = "2020-10-02"
+  let old = azure.storage_with_key("montrealshop", pretend.KEY, settings)?.blobs().container("menus")?.blob("a")
+  pretend.assert_has(pretend.failure(old.signed_address(read)), "for Storage's version 2020-12-06 or later, not 2020-10-02")
+}
+
+fn test_a_whole_account() -> ! {
+  let _ = pretend.clean()
+  let s = azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())
+  let g = azure.grant([azure.CanRead], 60)
+  let one = s.signature(g, [azure.InFiles, azure.InBlobs, azure.InTables, azure.InQueues], [azure.ObjectLevel, azure.ServiceLevel, azure.ContainerLevel])
+  assert_eq([has("?{one}", "ss"), has("?{one}", "srt"), has("?{one}", "sp")], ["bqtf", "sco", "r"])
+  pretend.assert_has(pretend.failure(s.signature(g, [], [azure.ObjectLevel])), "say which services")
+  pretend.assert_has(pretend.failure(s.signature(g, [azure.InBlobs], [])), "say which services")
+  pretend.assert_has(pretend.failure(s.signature(azure.grant_by_policy("x"), [azure.InBlobs], [azure.ObjectLevel])), "has no policy")
+  let t = azure.session_with_token("x", pretend.quick())?.storage("montrealshop")
+  pretend.assert_has(pretend.failure(t.signature(g, [azure.InBlobs], [azure.ObjectLevel])), "needs its key")
+}
+
+// ================================================================ with a token
+
+fn delegation(value: String, from: String, to: String) -> http.Response {
+  http.text("<UserDelegationKey><SignedOid>o</SignedOid><SignedTid>t</SignedTid><SignedStart>{from}</SignedStart><SignedExpiry>{to}</SignedExpiry><SignedService>b</SignedService><SignedVersion>2025-11-05</SignedVersion><Value>{value}</Value></UserDelegationKey>")
+}
+
+fn moment(seconds: Int) -> String {
+  dates.second(time.now().add_seconds(seconds))
+}
+
+fn test_signing_with_a_token() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => delegation(pretend.KEY, moment(-300), moment(7_200)))
+  let s = azure.session_with_token("the-token", pretend.quick())?.storage("montrealshop")
+  let b = s.blobs().container("menus")?.blob("a")
+  let address = b.signed_address(azure.grant([azure.CanRead], HOUR).with_correlation_id("journal-7"))
+  assert_eq([has(address, "skoid"), has(address, "sktid"), has(address, "scid"), has(address, "skv")], ["o", "t", "journal-7", "2025-11-05"])
+  let q = http.sent()[0]
+  assert_eq([q.method, q.url], ["POST", "https://montrealshop.blob.core.windows.net/?restype=service&comp=userdelegationkey"])
+  assert_eq(pretend.header(q, "authorization"), "Bearer the-token")
+  pretend.assert_has(q.body, "<KeyInfo><Start>")
+
+  // The same key signs the next ones, and a longer one takes another.
+  for name in ["b", "c"] {
+    let _ = s.blobs().container("menus")?.blob(name)?.signed_address(azure.grant([azure.CanRead], HOUR))
+  }
+  assert_eq(http.sent().len(), 1)
+  let _ = b.signed_address(azure.grant([azure.CanRead], 86_400))
+  assert_eq(http.sent().len(), 2)
+
+  // Queues have their own.
+  let queue = s.queues().queue("commandes")?.signed_address(azure.grant([azure.CanRead], 60))
+  assert_eq([has(queue, "skoid"), has(queue, "sr")], ["o", ""])
+  pretend.assert_has(http.sent()[2].url, "https://montrealshop.queue.core.windows.net/")
+
+  // A copy from another blob is read with such an address.
+  let _ = b.copy_of(s.blobs().container("menus")?.blob("b")?)?.start()
+  pretend.assert_has(pretend.header(sent(), "x-ms-copy-source"), "skoid=o")
+
+  pretend.assert_has(pretend.failure(b.signed_address(azure.grant_by_policy("x"))), "needs the account's key")
+  pretend.assert_has(pretend.failure(b.signed_address(azure.grant([azure.CanRead], 604_800).from(time.now().add_seconds(60)))), "ends within 7 days")
+}
+
+fn test_keys_that_arent() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => delegation("not base64!", "", ""))
+  let s = azure.session_with_token("the-token", pretend.quick())?.storage("montrealshop")
+  let b = s.blobs().container("menus")?.blob("a")
+  pretend.assert_has(pretend.failure(b.signed_address(azure.grant([azure.CanRead], 60))), "Failed: azure: montrealshop.blob.core.windows.net: the key to sign with isn't one")
+
+  // One without its times signs once, and isn't kept.
+  http.fake_with(fn(_s) => delegation(pretend.KEY, "", "soon"))
+  let c = azure.session_with_token("the-token", pretend.quick())?.storage("montrealshop")?.blobs().container("menus")?.blob("a")
+  for _ in 0..2 {
+    let _ = c.signed_address(azure.grant([azure.CanRead], 60))
+  }
+  assert_eq(http.sent().len(), 2)
+
+  var old = pretend.quick()
+  old.storage_version = "2024-11-04"
+  let q = azure.session_with_token("x", old)?.storage("montrealshop")?.queues().queue("commandes")
+  pretend.assert_has(pretend.failure(q.signed_address(azure.grant([azure.CanRead], 60))), "needs Storage's version 2025-07-05")
+}

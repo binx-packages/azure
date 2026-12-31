@@ -47,9 +47,8 @@ type Request {
   #[Sensitive]
   private secrets: List[String] = []
 
-  // The largest answer, when it isn't the settings', and who gets it piece by piece.
+  // The largest answer, when it isn't the settings'.
   private most: Int = 0
-  private give: (fn(Bytes) -> !)? = none
 
   // ================================================================ what to send
 
@@ -245,10 +244,6 @@ type Request {
     if self.most > 0 {
       ask = ask.max_size(self.most)
     }
-    match self.give {
-      some(give) -> ask = ask.each_part(give)
-      none -> {}
-    }
     if self.body_type != "" {
       ask = ask.with_bytes(self.body, self.body_type)
     } else if self.body.len() > 0 {
@@ -349,13 +344,6 @@ fn as_text(r: Request) -> String! {
 fn limited(r: Request, most: Int) -> Request {
   var out = r.header("accept-encoding", "identity")
   out.most = most
-  out
-}
-
-// One whose answer goes to `give`, a piece at a time.
-fn streamed(r: Request, give: fn(Bytes) -> !) -> Request {
-  var out = r.header("accept-encoding", "identity")
-  out.give = give
   out
 }
 

@@ -71,7 +71,7 @@ fn with_key(k: StorageKey, t: Target, g: Grant, order: String, settings: Setting
   }
   f["sv"] = version
   f["sr"] = t.kind
-  f["sig"] = k.sign(lines.join("\n"))
+  f["sig"] = signature(k, lines)?
   query(f)
 }
 
@@ -114,7 +114,7 @@ fn with_delegation(k: DelegationKey, t: Target, g: Grant, order: String, setting
   f["ske"] = k.ends
   f["sks"] = k.service
   f["skv"] = k.version
-  f["sig"] = k.key.sign(lines.join("\n"))
+  f["sig"] = signature(k.key, lines)?
   query(f)
 }
 
@@ -133,8 +133,19 @@ fn for_account(k: StorageKey, services: String, kinds: String, g: Grant, order: 
   f["sv"] = version
   f["ss"] = services
   f["srt"] = kinds
-  f["sig"] = k.sign(lines.join("\n"))
+  f["sig"] = signature(k, lines)?
   query(f)
+}
+
+// Signs the fields, one on each line. A blob's name or a header with a line break in it
+// would be fields of its own, and the signature could be read as one for something else.
+private fn signature(k: StorageKey, lines: List[String]) -> String! {
+  for line in lines {
+    if line.contains("\n") or line.contains("\r") {
+      return Invalid("azure: nothing in a signed address has a line break: not the blob's name, not what a browser is told")
+    }
+  }
+  k.sign(lines.join("\n"))
 }
 
 private fn pick(f: Map[String, String], names: List[String]) -> List[String] {

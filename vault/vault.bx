@@ -49,7 +49,8 @@ type Vault {
     secret.read(self.call(r)?)
   }
 
-  // Changes what's said about a version, not its value. "" for the newest.
+  // Changes what's said about a version, not its value. "" for the newest. The tags are
+  // replaced, and it's enabled or not; a type or a time that isn't given stays.
   fn update(self, name: String, version: String, about: About) -> Secret! {
     let which = version == "" ? "" : "/{checked(version)?}"
     let r = self.ask(kinds.Patch, "/secrets/{checked(name)?}{which}").text(secret.to_json("", about), JSON)

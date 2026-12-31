@@ -145,6 +145,18 @@ fn session_from_source(own: source.Source, s: settings.Settings) -> session.Sess
   session.from_source(own, kinds.OwnSource, s)
 }
 
+/*
+  The first of these sessions whose credentials give a token, for an order of your own.
+  From then on it's always that one. Close only the new one: it closes the others.
+
+    let server = azure.session_on_azure(azure.SystemAssigned, settings)
+    let desk = azure.session_with_tool(azure.AzureCli, settings)
+    let session = azure.session_from_first([server, desk], settings)
+*/
+fn session_from_first(all: List[session.Session], s: settings.Settings) -> session.Session! {
+  session.from_first(all, s)
+}
+
 // Without credentials, for what everybody may read.
 fn session_without_credentials(s: settings.Settings) -> session.Session {
   session.without_tokens(kinds.Anonymous, s)

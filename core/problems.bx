@@ -136,7 +136,7 @@ fn make(code: String, status: Int, message: String, fields: Map[String, String])
   And anything else: HTML from a proxy, or nothing.
 */
 private fn read(body: String) -> Said {
-  let start = body.slice(0, body.len() < 100 ? body.len() : 100).trim_start()
+  let start = body.trim_start()
   if start.starts_with("<") or start.starts_with("\u{feff}") {
     return read_xml(body)
   }

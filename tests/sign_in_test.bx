@@ -441,6 +441,31 @@ fn test_a_function_of_yours() -> ! {
 
 // ================================================================ jobs
 
+// Several, in an order of one's own.
+fn test_the_first_that_works() -> ! {
+  let _ = pretend.clean()
+  let c = pretend.quick()
+  let calls = shared.number(0)
+  let broken = azure.session_from_function(fn(_s) {
+    calls.add(1)
+    return Unauthorized("no badge")
+  }, c)
+  let works = azure.session_from_function(fn(scope) => azure.Token("for {scope}", 0), c)
+  let s = azure.session_from_first([broken, works], c)
+  assert_eq(s.token_for("a")?.text, "for a")
+  assert_eq(s.token_for("b")?.text, "for b")
+
+  // It stays the one.
+  assert_eq(calls.get(), 1)
+  s.close()
+
+  let none_works = azure.session_from_first([azure.session_from_function(fn(_s) => Unauthorized("no badge"), c), azure.session_from_function(fn(_s) => Unauthorized("no key"), c)], c)
+  pretend.assert_has(pretend.failure(none_works.token_for("a")), "Unauthorized: azure: none of these credentials gave a token: no badge; no key")
+  none_works.close()
+  pretend.assert_has(pretend.failure(azure.session_from_first([], c)), "Invalid: azure: say at least one session")
+  pretend.assert_has(pretend.failure(azure.session_from_first([azure.session_without_credentials(c)], c)), "Invalid: azure: a session without tokens")
+}
+
 fn test_azure_pipelines() -> ! {
   let _ = pretend.clean()
   let make = fn() => azure.app_in_pipelines(pretend.TENANT, pretend.CLIENT, "connection-7", pretend.quick())

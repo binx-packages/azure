@@ -184,6 +184,11 @@ fn test_hostile_errors() {
   let file = "<!DOCTYPE x [<!ENTITY a SYSTEM \"file:///etc/passwd\">]><Error><Code>&a;</Code></Error>"
   pretend.assert_lacks(failed(file, 400).message, "root")
 
+  // A letter of two bytes wherever a text could be cut.
+  for n in 95..105 {
+    assert_eq(failed("a".repeat(n) + "é".repeat(50), 400).message, "azure: blobs: status 400")
+  }
+
   let long = failed('{"message":"' + "é".repeat(5_000) + '\\nX"}', 400).message
   assert_eq(long.len() < 1_100, true)
   assert_eq(long.ends_with("é..."), true)

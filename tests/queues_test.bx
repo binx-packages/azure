@@ -1,0 +1,188 @@
+// Queues: what's sent, what's read, and messages that aren't.
+
+import azure
+import base64
+import http
+import shared
+import tests.pretend
+import time
+
+let HOST = "https://montrealshop.queue.core.windows.net"
+
+fn queues() -> azure.Queues! {
+  azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())?.queues()
+}
+
+fn orders() -> azure.Queue! {
+  queues()?.queue("commandes")
+}
+
+fn sent() -> String {
+  let all = http.sent()
+  let q = all[all.len() - 1]
+  "{q.method} {q.url.replace(HOST, "")}"
+}
+
+fn body() -> String {
+  let all = http.sent()
+  all[all.len() - 1].body
+}
+
+fn message(id: String, text: String) -> String {
+  "<QueueMessage><MessageId>{id}</MessageId><InsertionTime>Fri, 26 Jun 2015 23:39:12 GMT</InsertionTime><ExpirationTime>Fri, 03 Jul 2015 23:39:12 GMT</ExpirationTime><PopReceipt>r+/{id}</PopReceipt><TimeNextVisible>Fri, 26 Jun 2015 23:39:42 GMT</TimeNextVisible><DequeueCount>2</DequeueCount>{text == "" ? "" : "<MessageText>{text}</MessageText>"}</QueueMessage>"
+}
+
+fn answer(inside: String) {
+  http.fake_with(fn(_s) => http.text("\u{feff}<?xml version=\"1.0\"?><QueueMessagesList>{inside}</QueueMessagesList>"))
+}
+
+fn test_messages() -> ! {
+  let _ = pretend.clean()
+  let q = orders()
+  assert_eq([q.name, q.address()], ["commandes", "{HOST}/commandes"])
+  answer(message("1", ""))
+  let m = q.send("Commande <1042> & été")
+  assert_eq(sent(), "POST /commandes/messages?visibilitytimeout=0&messagettl=604800")
+  pretend.assert_has(body(), "<QueueMessage><MessageText>Commande &lt;1042&gt; &amp; été</MessageText></QueueMessage>")
+  assert_eq([m.id, m.text, m.receipt], ["1", "Commande <1042> & été", "r+/1"])
+  let _ = q.send_with("x", azure.Sending(30, -1, true))
+  assert_eq(sent(), "POST /commandes/messages?visibilitytimeout=30&messagettl=-1")
+
+  answer(message("1", "un") + message("2", "deux"))
+  let all = q.receive(32, 60)
+  assert_eq(sent(), "GET /commandes/messages?numofmessages=32&visibilitytimeout=60")
+  assert_eq(all.map(fn(o) => "{o.id} {o.text} {o.tries}"), ["1 un 2", "2 deux 2"])
+  let _ = q.peek(1)
+  assert_eq(sent(), "GET /commandes/messages?numofmessages=1&peekonly=true")
+  answer("")
+  assert_eq(q.receive(1, 1)?.len(), 0)
+  for n in [0, 33, -1] {
+    pretend.assert_has(pretend.failure(q.receive(n, 1)), "Invalid: azure: 1 to 32 messages at once")
+    pretend.assert_has(pretend.failure(q.peek(n)), "Invalid: azure: 1 to 32 messages at once")
+  }
+  q.clear()
+  assert_eq(sent(), "DELETE /commandes/messages")
+}
+
+fn test_work_on_a_message() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("").status(204).with_header("x-ms-popreceipt", "second").with_header("x-ms-time-next-visible", "Fri, 26 Jun 2015 23:39:12 GMT"))
+  let m = orders()?.message("a/1", "first+")
+  let n = m.extend(120)
+  assert_eq(sent(), "PUT /commandes/messages/a%2F1?popreceipt=first%2B&visibilitytimeout=120")
+  assert_eq(n.receipt, "second")
+  match n.visible_at {
+    some(t) -> assert_eq(t.unix(), time.parse("2015-06-26T23:39:12Z")?.unix())
+    none -> panic("it says when")
+  }
+  let u = n.update("à moitié", 60)
+  pretend.assert_has(body(), "<MessageText>à moitié</MessageText>")
+  assert_eq(u.text, "à moitié")
+  u.delete()
+  assert_eq(sent(), "DELETE /commandes/messages/a%2F1?popreceipt=second")
+
+  answer("<QueueMessage><MessageId>1</MessageId><MessageText>x</MessageText></QueueMessage>")
+  let seen = orders()?.peek(1)?[0]
+  pretend.assert_has(pretend.failure_of(seen.delete()), "Invalid: azure: a message that was only looked at")
+  pretend.assert_has(pretend.failure(seen.extend(1)), "receive it")
+}
+
+// Sending twice makes two: only when you say so. Deleting twice is deleting.
+fn test_again() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("").status(503))
+  let q = orders()
+  pretend.assert_has(pretend.failure(q.send("x")), "Unavailable: ")
+  assert_eq(http.sent().len(), 1)
+  pretend.assert_has(pretend.failure(q.send_with("x", azure.Sending(repeat: true))), "Unavailable: ")
+  assert_eq(http.sent().len(), 6)
+
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => http.text("").status(count.add(1) == 1 ? 503 : 404))
+  orders()?.message("1", "r").delete()
+  assert_eq(count.get(), 2)
+  pretend.assert_has(pretend.failure_of(orders()?.message("1", "r").delete()), "NotFound: ")
+}
+
+fn test_in_base64() -> ! {
+  let _ = pretend.clean()
+  answer(message("1", base64.encode("\u{0}été".to_bytes())))
+  let q = orders()?.in_base64()
+  assert_eq(q.receive(1, 1)?[0].text, "\u{0}été")
+  let _ = q.send("\u{0}été")
+  pretend.assert_has(body(), "<MessageText>{base64.encode("\u{0}été".to_bytes())}</MessageText>")
+  pretend.assert_has(pretend.failure(orders()?.send("\u{0}")), "Invalid: azure: the message has something that XML can't have")
+
+  // What isn't base64 says which one it is, so that it can be deleted.
+  answer(message("7", "???"))
+  match q.receive(1, 1) {
+    ok(_) -> panic("it isn't base64")
+    err(e) -> {
+      pretend.assert_has(e.message, "the message 7 isn't text in base64")
+      assert_eq([e.fields["message"] ?? "", e.fields["receipt"] ?? ""], ["7", "r+/7"])
+    }
+  }
+
+  pretend.assert_has(pretend.failure(orders()?.send("a".repeat(65_537))), "Invalid: azure: a message has at most 65536 bytes, and this one 65537")
+  pretend.assert_has(pretend.failure(q.send("a".repeat(60_000))), "and this one 80000 in base64")
+}
+
+fn test_answers_that_arent() -> ! {
+  let _ = pretend.clean()
+  answer("")
+  pretend.assert_has(pretend.failure(orders()?.send("x")), "the answer doesn't have the message that was sent")
+  http.fake_with(fn(_s) => http.text("<html/>"))
+  pretend.assert_has(pretend.failure(orders()?.receive(1, 1)), "the answer has html instead of QueueMessagesList")
+}
+
+fn test_the_queue() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("").with_header("x-ms-approximate-messages-count", "42").with_header("x-ms-meta-City", "Laval"))
+  let q = orders()
+  q.create()
+  assert_eq(sent(), "PUT /commandes")
+  q.create_with({"City": "Laval"})
+  assert_eq(pretend.header(http.sent()[1], "x-ms-meta-city"), "Laval")
+  let p = q.properties()
+  assert_eq(sent(), "GET /commandes?comp=metadata")
+  assert_eq([p.messages, p.metadata.len()], [42, 1])
+  assert_eq(q.exists()?, true)
+  q.set_metadata({"a": "b"})
+  assert_eq(sent(), "PUT /commandes?comp=metadata")
+  q.delete()
+  assert_eq(sent(), "DELETE /commandes")
+  q.set_policies([azure.Policy("workers", [azure.CanProcess, azure.CanRead])])
+  assert_eq(sent(), "PUT /commandes?comp=acl")
+  pretend.assert_has(body(), "<Permission>rp</Permission>")
+  http.fake_with(fn(_s) => http.text("<SignedIdentifiers><SignedIdentifier><Id>workers</Id></SignedIdentifier></SignedIdentifiers>"))
+  assert_eq(orders()?.policies()?[0].name, "workers")
+  http.fake_with(fn(_s) => http.text("").status(404))
+  assert_eq(orders()?.exists()?, false)
+  http.fake_with(fn(_s) => http.text("").status(403))
+  pretend.assert_has(pretend.failure(orders()?.exists()), "Forbidden: ")
+  for bad in ["", "Commandes", "a/b", "../x"] {
+    pretend.assert_has(pretend.failure(queues()?.queue(bad)), "Invalid: azure: a queue's name")
+  }
+}
+
+fn test_the_account() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => http.text(s.url.contains("marker=m") ? "<EnumerationResults/>" : "<EnumerationResults><Queues><Queue><Name>commandes</Name><Metadata><City>Laval</City></Metadata></Queue><Queue/></Queues><NextMarker>m</NextMarker></EnumerationResults>"))
+  var pages = queues()?.list().prefix("c").with_metadata().page_size(9_999).at_most(5)
+  let all = pages.next()? ?? []
+  assert_eq(sent(), "GET /?comp=list&prefix=c&include=metadata&maxresults=5000")
+  assert_eq([all[0].name, all[0].metadata["city"] ?? "", all[1].name], ["commandes", "Laval", ""])
+  assert_eq(pages.mark(), "m")
+  assert_eq((pages.next()? ?? []).len(), 0)
+  assert_eq(pages.next()?, none)
+  var later = queues()?.list().page_size(0).starting_at("m")
+  let _ = later.next()
+  assert_eq(sent(), "GET /?comp=list&maxresults=1&marker=m")
+
+  http.fake_with(fn(s) => http.text(s.url.contains("stats") ? "<StorageServiceStats><GeoReplication><Status>live</Status></GeoReplication></StorageServiceStats>" : "<StorageServiceProperties/>"))
+  assert_eq(queues()?.settings()?.keep_deleted_days, none)
+  queues()?.set_settings(azure.ServiceSettings(cors: []))
+  pretend.assert_has(body(), "<StorageServiceProperties><Cors")
+  assert_eq(queues()?.statistics()?.state, "live")
+  pretend.assert_has(sent(), "https://montrealshop-secondary.queue.core.windows.net/")
+}

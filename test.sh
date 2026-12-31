@@ -11,6 +11,5 @@ binx check azure.bx
 export HTTPS_PROXY=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9
 export HTTP_PROXY=http://127.0.0.1:9 http_proxy=http://127.0.0.1:9
 export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
-export NO_GCE_CHECK=true
 
 binx test tests --coverage --min 100 --timeout 120 "$@"

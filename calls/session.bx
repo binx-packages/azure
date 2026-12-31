@@ -228,6 +228,34 @@ fn from_chain(c: Chain, settings: Settings) -> Session {
   Session(settings, c.kind(), c, c, keeper.start(c, settings), shared.table(), shared.table())
 }
 
+// Another session's credentials, for one that has several.
+private type Taken implements Source {
+  session: Session
+
+  fn token(self, want: Want) -> Token! {
+    self.session.source.token(want)
+  }
+
+  fn close(self) {
+    self.session.close()
+  }
+}
+
+// The first of these that gives a token.
+fn from_first(all: List[Session], settings: Settings) -> Session! {
+  if all.len() == 0 {
+    return Invalid("azure: say at least one session")
+  }
+  var sources: List[Source] = []
+  for s in all {
+    match s.keeper {
+      some(_) -> sources.push(Taken(s))
+      none -> return Invalid("azure: a session without tokens can't be one of several")
+    }
+  }
+  from_source(simple.FirstOf(sources, shared.number(0)), kinds.OwnSource, settings)
+}
+
 // One that has no tokens.
 fn without_tokens(kind: Kind, settings: Settings) -> Session {
   Session(settings, kind, none, simple.Nobody(), none, shared.table(), shared.table())
