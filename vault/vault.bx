@@ -19,6 +19,8 @@ import core.problems
 import jsonvalue
 import vault.secret.{About, DeletedSecret, Secret, SecretText}
 
+let JSON = "application/json"
+
 type Vault {
   service: Service
 
@@ -43,14 +45,14 @@ type Vault {
     if value == "" {
       return Invalid("azure: the value of the secret {name} is empty")
     }
-    let r = self.ask(kinds.Put, "/secrets/{checked(name)?}").json(secret.to_json(value, about)).hide(value)
+    let r = self.ask(kinds.Put, "/secrets/{checked(name)?}").text(secret.to_json(value, about), JSON).hide(value)
     secret.read(self.call(r)?)
   }
 
   // Changes what's said about a version, not its value. "" for the newest.
   fn update(self, name: String, version: String, about: About) -> Secret! {
     let which = version == "" ? "" : "/{checked(version)?}"
-    let r = self.ask(kinds.Patch, "/secrets/{checked(name)?}{which}").json(secret.to_json("", about))
+    let r = self.ask(kinds.Patch, "/secrets/{checked(name)?}{which}").text(secret.to_json("", about), JSON)
     secret.read(self.call(r.safe_to_repeat())?)
   }
 
@@ -109,7 +111,7 @@ type Vault {
   // Puts a backup back. Conflict when the name is there already.
   fn restore(self, backup: SecretText) -> Secret! {
     let body = jsonvalue.object().value("value", jsonvalue.string(backup.reveal())).done().encode()
-    secret.read(self.call(self.ask(kinds.Post, "/secrets/restore").json(body).hide(backup.reveal()))?)
+    secret.read(self.call(self.ask(kinds.Post, "/secrets/restore").text(body, JSON).hide(backup.reveal()))?)
   }
 
   // ---------------------------------------------------------------- calls

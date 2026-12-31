@@ -1,0 +1,569 @@
+// Calls to any service: what goes, what comes back, trying again, pages, long work, and
+// servers that ask for more than they should have.
+
+import azure
+import calls.challenge
+import http
+import retry
+import shared
+import tests.pretend
+import time
+import url
+
+type Thing {
+  name: String = ""
+}
+
+type Things {
+  value: List[Thing] = []
+}
+
+fn arm() -> azure.Service! {
+  azure.session_with_token("the-token", pretend.quick())?.service(azure.ResourceManager)
+}
+
+fn address(i: Int) -> String {
+  http.sent()[i].url
+}
+
+fn test_a_call() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text('{"name":"montréal"}'))
+  let s = arm()
+  assert_eq(s.name, "management.azure.com")
+  let got: Thing = s.with_version("2021-04-01").get("/subscriptions/1")
+  assert_eq(got.name, "montréal")
+  let q = http.sent()[0]
+  assert_eq([q.method, q.url], ["GET", "https://management.azure.com/subscriptions/1?api-version=2021-04-01"])
+  assert_eq(pretend.header(q, "authorization"), "Bearer the-token")
+  assert_eq(pretend.header(q, "x-ms-client-request-id").len(), 36)
+  assert_eq(pretend.header(q, "user-agent").starts_with("azure-binx/"), true)
+
+  // A path or a call that says its version keeps it.
+  let _ = s.with_version("2021-04-01").request(azure.Get, "/a?api-version=1").send()
+  assert_eq(address(1), "https://management.azure.com/a?api-version=1")
+  let _ = s.with_version("2021-04-01").request(azure.Get, "/a?x=1").query("Api-Version", "2").send()
+  assert_eq(address(2), "https://management.azure.com/a?x=1&Api-Version=2")
+  let _ = s.request(azure.Get, "/a").query("$filter", "name eq 'été'").query("$filter", "b").send()
+  assert_eq(address(3), "https://management.azure.com/a?%24filter=name%20eq%20%27%C3%A9t%C3%A9%27&%24filter=b")
+}
+
+fn test_the_other_methods() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => http.text(s.body == "" ? "\{\}" : s.body))
+  let s = arm()?.with_header("X-Shop", "montreal")
+  let body = Thing("laval")
+  let a: Thing = s.post("/a", body)
+  let b: Thing = s.put("/b", body)
+  let c: Thing = s.patch("/c", body)
+  s.delete("/d")
+  assert_eq([a.name, b.name, c.name], ["laval", "laval", "laval"])
+  assert_eq(http.sent().map(fn(q) => q.method), ["POST", "PUT", "PATCH", "DELETE"])
+  assert_eq(pretend.header(http.sent()[0], "content-type"), "application/json")
+  assert_eq(pretend.header(http.sent()[3], "x-shop"), "montreal")
+
+  let _ = s.request(azure.Put, "/e").text("a", "text/plain").header("If-Match", "x").if_match("y").if_none_match("z").timeout(1000).send()
+  let q = http.sent()[4]
+  assert_eq([pretend.header(q, "if-match"), pretend.header(q, "if-none-match"), pretend.header(q, "content-type")], ["y", "z", "text/plain"])
+  let _ = s.request(azure.Put, "/f").bytes("b".to_bytes(), "").send()
+  assert_eq(pretend.header(http.sent()[5], "content-type"), "application/octet-stream")
+}
+
+fn test_paths_that_arent() -> ! {
+  let _ = pretend.clean()
+  for bad in ["", "a", "/a b", "/a\r\nX: y", "/a#b", "/a\\b", "@evil.example/"] {
+    pretend.assert_has(pretend.failure(arm()?.request(azure.Get, bad).send()), "Invalid: azure: a path begins with /")
+  }
+  assert_eq(http.sent().len(), 0)
+}
+
+fn test_answers_that_arent_expected() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("<html>"))
+  let got: Thing! = arm()?.get("/a")
+  pretend.assert_has(pretend.failure(got), "Failed: azure: management.azure.com: the answer isn't what was expected")
+  http.fake_with(fn(_s) => http.text("").status(304))
+  match arm()?.request(azure.Get, "/a").if_none_match("x").send() {
+    ok(_) -> panic("304 isn't an answer to use")
+    err(e) -> assert_eq(azure.is_unchanged(e), true)
+  }
+}
+
+// ================================================================ which servers
+
+fn test_where_tokens_go() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("\{\}"))
+  let s = azure.session_with_token("the-token", pretend.quick())
+  let config = s.service_at(azure.AppConfiguration, "https://shop.azconfig.io/")
+  let _ = config.request(azure.Get, "/kv").send()
+  assert_eq(address(0), "https://shop.azconfig.io/kv")
+
+  // A server of somebody else's gets nothing, whatever its name looks like.
+  for bad in ["https://shop.azconfig.io.evil.example", "https://evilazconfig.io", "https://shop.vault.azure.net"] {
+    pretend.assert_has(pretend.failure(s.service_at(azure.AppConfiguration, bad)), "Forbidden: azure: ")
+  }
+  for bad in ["http://shop.azconfig.io", "https://shop.azconfig.io@evil.example", "https://shop.azconfig.io\\@evil.example"] {
+    pretend.assert_has(pretend.failure(s.service_at(azure.AppConfiguration, bad)), "Invalid: azure: the service's address")
+  }
+
+  // Unless the program says that it's its own.
+  let mine = s.service_at(azure.OwnApi("api://orders"), "https://orders.example.qc.ca")
+  let _ = mine.request(azure.Get, "/a").send()
+  assert_eq(address(1), "https://orders.example.qc.ca/a")
+  pretend.assert_has(pretend.failure(s.service(azure.AppConfiguration)), "Invalid: azure: each resource of this service has its own address")
+}
+
+fn test_without_credentials() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("\{\}"))
+  let _ = azure.session_without_credentials(pretend.quick()).service(azure.ResourceManager)?.request(azure.Get, "/metadata").send()
+  let _ = arm()?.without_credentials().request(azure.Get, "/metadata").send()
+  for q in http.sent() {
+    assert_eq(pretend.header(q, "authorization"), "")
+  }
+}
+
+// The token goes to the server that was called, and not where that one points.
+fn test_no_redirect() -> ! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let asked = shared.number(0)
+  let other = pretend.serve(fn(_r) {
+    asked.add(1)
+    http.text("\{\}")
+  })
+  let first = pretend.serve(fn(_r) => http.text("").status(307).with_header("Location", "{other}/stolen"))
+  let s = azure.session_with_token("the-token", pretend.quick())?.service_at(azure.ResourceManager, first)
+  pretend.assert_has(pretend.failure(s.request(azure.Get, "/a").send()), "Failed: azure: 127.0.0.1: status 307")
+  assert_eq(asked.get(), 0)
+}
+
+// ================================================================ again
+
+fn test_tried_again() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => match count.add(1) {
+    1 -> http.text("").status(503)
+    2 -> http.text("").status(429).with_header("x-ms-retry-after-ms", "1")
+    3 -> Unavailable("nobody there")
+    _ -> http.text("good")
+  })
+  assert_eq(arm()?.request(azure.Get, "/a").send()?.body, "good")
+  assert_eq(count.get(), 4)
+
+  // It's the same call for Microsoft's support.
+  let ids = http.sent().map(fn(q) => pretend.header(q, "x-ms-client-request-id"))
+  assert_eq(ids.filter(fn(i) => i == ids[0]).len(), 4)
+}
+
+fn always(status: Int) -> fn(http.Sent) -> http.Response! {
+  fn(_s) => http.text("").status(status)
+}
+
+fn test_not_tried_again() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(always(503))
+  let s = arm()
+
+  // Doing it twice may do it twice.
+  pretend.assert_has(pretend.failure(s.request(azure.Post, "/a").send()), "Unavailable: ")
+  assert_eq(http.sent().len(), 1)
+  pretend.assert_has(pretend.failure(s.request(azure.Post, "/a").safe_to_repeat().send()), "Unavailable: ")
+  assert_eq(http.sent().len(), 6)
+  pretend.assert_has(pretend.failure(s.request(azure.Get, "/a").tries(2).send()), "Unavailable: ")
+  assert_eq(http.sent().len(), 8)
+  pretend.assert_has(pretend.failure(s.request(azure.Get, "/a").attempt()), "Unavailable: ")
+  assert_eq(http.sent().len(), 9)
+
+  // What's wrong stays wrong.
+  http.fake_with(always(400))
+  pretend.assert_has(pretend.failure(arm()?.request(azure.Get, "/a").send()), "Invalid: ")
+  assert_eq(http.sent().len(), 1)
+
+  // A server that wants an hour of patience doesn't get it.
+  http.fake_with(fn(_s) => http.text("").status(429).with_header("Retry-After", "3600"))
+  let before = time.now_ms()
+  pretend.assert_has(pretend.failure(arm()?.request(azure.Get, "/a").send()), "Unavailable: ")
+  assert_eq(http.sent().len(), 1)
+  assert_eq(time.now_ms() - before < 2_000, true)
+}
+
+fn test_your_own_way() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(always(503))
+  let s = azure.session_with_token("x", pretend.quick())?.with_retries(retry.constant(1).tries(2))
+  pretend.assert_has(pretend.failure(s.service(azure.ResourceManager)?.request(azure.Get, "/a").send()), "Unavailable: ")
+  assert_eq(http.sent().len(), 2)
+  var c = pretend.quick()
+  c.all_tries_ms = 0
+  pretend.assert_has(pretend.failure(azure.session_with_token("x", c)?.service(azure.ResourceManager)?.request(azure.Get, "/a").send()), "Unavailable: ")
+  assert_eq(http.sent().len(), 7)
+}
+
+fn test_who_hears_about_calls() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => s.url.ends_with("/bad?x=1") ? http.text("").status(404).with_header("x-ms-request-id", "r-1") : http.text("\{\}"))
+  let heard: Channel[String] = channel()
+  let s = azure.session_with_token("the-token", pretend.quick())?.traced(
+    fn(names) {
+      heard.send(names.join(" "))
+      "span"
+    },
+    fn(span, names) {
+      heard.send("{span} {names.join(" ")}")
+    }
+  )
+  let service = s.service(azure.ResourceManager)
+  let _ = service.request(azure.Get, "/good").send()
+  let _ = pretend.failure(service.request(azure.Get, "/bad?x=1").send())
+  let _ = pretend.failure(service.request(azure.Post, "/bad?x=1").send())
+  heard.close()
+  var all: List[String] = []
+  for line in heard {
+    pretend.assert_lacks(line, "the-token")
+    all.push(line)
+  }
+  assert_eq(all[0], "rpc.system azure-api http.request.method GET server.address management.azure.com url.path /good")
+  assert_eq(all[1], "span http.response.status_code 200")
+  pretend.assert_has(all[2], "url.path /bad")
+  pretend.assert_lacks(all[2], "x=1")
+  pretend.assert_has(all[3], "span error.type 404 error.message azure: management.azure.com: status 404 http.response.status_code 404 azure.request_id r-1")
+  assert_eq(all.len(), 6)
+}
+
+// ================================================================ tokens that a service refuses
+
+fn counted(tokens: shared.Number, c: azure.Settings) -> azure.Session {
+  azure.session_from_function(fn(scope: String) => azure.Token("{scope.slice(8, 13)}-{tokens.add(1)}", 0), c)
+}
+
+fn test_a_token_that_was_taken_back() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => pretend.header(s, "authorization").ends_with("-1") ? http.text("").status(401) : http.text("good"))
+  let s = counted(shared.number(0), pretend.quick())
+  assert_eq(s.service(azure.ResourceManager)?.request(azure.Post, "/a").send()?.body, "good")
+  assert_eq(http.sent().map(fn(q) => pretend.header(q, "authorization")), ["Bearer manag-1", "Bearer manag-2"])
+  s.close()
+
+  // One that's always refused ends it: two requests, not a circle.
+  http.fake_with(always(401))
+  let other = counted(shared.number(0), pretend.quick())
+  pretend.assert_has(pretend.failure(other.service(azure.ResourceManager)?.request(azure.Get, "/a").send()), "Unauthorized: ")
+  assert_eq(http.sent().len(), 2)
+  other.close()
+
+  // The same token again isn't worth a second request.
+  http.fake_with(always(401))
+  pretend.assert_has(pretend.failure(arm()?.request(azure.Get, "/a").send()), "Unauthorized: ")
+  assert_eq(http.sent().len(), 1)
+}
+
+// What Entra gets when a service says what the token has to have.
+fn test_claims() -> ! {
+  let _ = pretend.clean()
+  let claims = "eyJhY2Nlc3NfdG9rZW4iOnsibmJmIjp7ImVzc2VudGlhbCI6dHJ1ZSwidmFsdWUiOiIxNjA0MTA2NjUxIn19fQ=="
+  let tokens = shared.number(0)
+  http.fake_with(fn(s) => if s.url.starts_with("https://login") {
+    pretend.token_answer("t{tokens.add(1)}", 3600)
+  } else {
+    pretend.header(s, "authorization") == "Bearer t1" ? http.text("").status(401).with_header("WWW-Authenticate", 'Bearer realm="", authorization_uri="https://login.microsoftonline.com/common/oauth2/authorize", error="insufficient_claims", claims="' + claims + '"') : http.text("good")
+  })
+  var c = pretend.quick()
+  c.continuous_access = true
+  let s = azure.session_as(azure.app_with_secret(pretend.TENANT, pretend.CLIENT, pretend.SECRET)?, c)
+  assert_eq(s.service(azure.MicrosoftGraph)?.request(azure.Get, "/v1.0/me").send()?.body, "good")
+  let form = url_decoded(http.sent()[2].body)
+  pretend.assert_has(form, 'claims={"access_token":{"nbf":{"essential":true,"value":"1604106651"},"xms_cc":{"values":["cp1"]}}}')
+  pretend.assert_has(http.sent()[2].url, pretend.TENANT)
+  s.close()
+}
+
+fn url_decoded(text: String) -> String {
+  url.decode(text.replace("+", "%20"))
+}
+
+fn read(value: String) -> challenge.Challenge! {
+  challenge.read(http.text("").status(401).with_header("WWW-Authenticate", value), "https://shop.vault.azure.net", "https://vault.azure.net", ["vault.azure.net"])
+}
+
+fn test_challenges() -> ! {
+  let usual = read('Bearer authorization="https://login.microsoftonline.com/' + pretend.TENANT + '", resource="https://vault.azure.net"')
+  assert_eq(usual, challenge.Challenge(pretend.TENANT))
+  let storage = read("Bearer authorization_uri=https://login.microsoftonline.com/{pretend.TENANT}/oauth2/authorize resource_id=https://vault.azure.net")
+  assert_eq(storage.tenant, pretend.TENANT)
+  assert_eq(read('Bearer scope="https://vault.azure.net/.default", authorization="https://login.microsoftonline.com/a/../b"')?.tenant, "a")
+  assert_eq(read('bearer')?.is_empty(), true)
+  assert_eq(read('Basic realm="x"')?.is_empty(), true)
+  assert_eq(read('Bearer authorization="https://x"')?.tenant, "")
+  assert_eq(read('Bearer authorization="https://x/a%2Fb"')?.tenant, "")
+  assert_eq(read('Bearer authorization="https://x/common')?.tenant, "")
+  assert_eq(read('Bearer error="insufficient_claims", claims="***"')?.claims, "")
+  assert_eq(read('Bearer error="insufficient_claims", claims="/w=="')?.claims, "")
+  assert_eq(read("Bearer error=")?.is_empty(), true)
+
+  // A token of something else, a part of the name that isn't whole, another vault's.
+  for bad in ["https://management.azure.com", "https://evil.example", "https://ault.azure.net", "https://azure.net", "https://net", "https://other.vault.azure.net", "https://vault.azure.net@evil.example"] {
+    pretend.assert_has(pretend.failure(read('Bearer resource="' + bad + '"')), "Forbidden: azure: the server asked for a token of")
+  }
+}
+
+// ================================================================ pages
+
+fn page(name: String, next: String) -> http.Response {
+  http.text('{"value":[{"name":"' + name + '"}]' + (next == "" ? "" : ',"nextLink":"' + next + '"') + "\}")
+}
+
+fn test_pages() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => match s.url {
+    "https://management.azure.com/a?api-version=1&top=2" -> page("one", "https://MANAGEMENT.azure.com:443/a?api-version=1&$skiptoken=x")
+    "https://management.azure.com/a?api-version=1&$skiptoken=x" -> page("two", "/a?api-version=1&$skiptoken=y")
+    _ -> page("three", "")
+  })
+  var pages = arm()?.pages("/a?api-version=1").query("top", "2")
+  var names: List[String] = []
+  while true {
+    let p: Things? = pages.next()
+    match p {
+      some(p) -> names.push(p.value[0].name)
+      none -> break
+    }
+    if names.len() == 1 {
+      assert_eq(pages.mark(), "https://MANAGEMENT.azure.com:443/a?api-version=1&$skiptoken=x")
+    }
+  }
+  assert_eq(names, ["one", "two", "three"])
+  assert_eq(pages.mark(), "")
+
+  var later = arm()?.pages("/a?api-version=1").starting_at("/a?api-version=1&$skiptoken=y")
+  let p: Things? = later.next()
+  assert_eq((p ?? Things()).value[0].name, "three")
+
+  // Microsoft Graph's name for it.
+  http.fake_with(fn(_s) => http.text('{"value":[],"@odata.nextLink":"/b"}'))
+  var graph = arm()?.pages("/a")
+  let _: Things? = graph.next()
+  assert_eq(graph.mark(), "/b")
+}
+
+fn next_of(first: String) -> String! {
+  http.fake_with(fn(s) => s.url.ends_with("/a") ? page("one", first) : page("two", ""))
+  var pages = arm()?.pages("/a")
+  let _: Things? = pages.next()
+  let p: Things?! = pages.next()
+  let got = match p {
+    ok(_) -> "{http.sent()[1].url}"
+    err(e) -> "{pretend.kind_of(e)}: {e.message}"
+  }
+  got
+}
+
+// The next page on another server would get the token.
+fn test_pages_that_lead_away() -> ! {
+  let _ = pretend.clean()
+  pretend.assert_has(next_of("https://evil.example/a?x=1")?, "Forbidden: azure: management.azure.com: the next page is on another server, evil.example")
+  assert_eq(http.sent().len(), 1)
+  pretend.assert_has(next_of("https://management.azure.com.evil.example/b")?, "Forbidden: ")
+  pretend.assert_has(next_of("https://management.azure.com@evil.example/b")?, "Invalid: ")
+  pretend.assert_has(next_of("http://management.azure.com/b")?, "Invalid: ")
+  pretend.assert_has(next_of("//evil.example/b")?, "Invalid: ")
+  pretend.assert_has(next_of("http://127.0.0.1/b")?, "Forbidden: ")
+
+  // A server of the same service is fine: Azure has them by region.
+  assert_eq(next_of("https://canadaeast.management.azure.com/b")?, "https://canadaeast.management.azure.com/b")
+  assert_eq(next_of("https://management.azure.com?x=1")?, "https://management.azure.com/?x=1")
+}
+
+fn test_pages_without_end() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => page("one", "/b"))
+  var pages = arm()?.pages("/a")
+  let _: Things? = pages.next()
+  let again: Things?! = pages.next()
+  pretend.assert_has(pretend.failure(again), "the list goes round")
+
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => page("one", "/b{count.add(1)}"))
+  var many = arm()?.pages("/a").at_most(3)
+  for _ in 0..3 {
+    let _: Things? = many.next()
+  }
+  let more: Things?! = many.next()
+  pretend.assert_has(pretend.failure(more), "Failed: azure: management.azure.com: more than 3 pages")
+
+  http.fake_with(fn(_s) => http.text("<html>"))
+  var broken = arm()?.pages("/a")
+  let p: Things?! = broken.next()
+  pretend.assert_has(pretend.failure(p), "the page isn't JSON")
+  http.fake_with(fn(_s) => http.text('{"value":7}'))
+  var wrong = arm()?.pages("/a")
+  let w: Things?! = wrong.next()
+  pretend.assert_has(pretend.failure(w), "the page isn't what was expected")
+}
+
+// ================================================================ long work
+
+// The answers of a server, by the last part of the address, one after the other.
+fn steps(all: Map[String, List[http.Response]]) -> fn(http.Sent) -> http.Response! {
+  let counts: shared.Table[String, Int] = shared.table()
+  fn(s) {
+    let path = s.url.split("?")[0]
+    let name = path.slice((path.find_last("/") ?? 0) + 1, path.len())
+    let n = counts.get(name) ?? 0
+    counts.put(name, n + 1)
+    let mine = all[name] ?? []
+    if mine.len() == 0 {
+      return NotFound("nothing for {name}")
+    }
+    mine[n < mine.len() ? n : mine.len() - 1]
+  }
+}
+
+fn said(status: Int, body: String, headers: Map[String, String]) -> http.Response {
+  var r = http.text(body).status(status)
+  for name in headers.keys() {
+    r = r.with_header(name, headers[name] ?? "")
+  }
+  r
+}
+
+let BASE = "https://management.azure.com"
+
+fn start(method: azure.Method) -> azure.Operation! {
+  arm()?.request(method, "/thing?api-version=1").json(Thing()).start()?.every(1, 2)
+}
+
+fn test_work_with_a_status() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(steps({
+    "thing": [said(201, "\{\}", {"Azure-AsyncOperation": "{BASE}/op?t=1"}), said(200, '{"name":"done"}', {})],
+    "op": [said(200, '{"status":"InProgress","percentComplete":40}', {"Retry-After": "0"}), said(200, '{"status":"Succeeded"}', {})]
+  }))
+  let seen: Channel[String] = channel()
+  let work = start(azure.Put)?.notice(fn(p) { seen.send("{p.state} {p.percent ?? -1} {p.done}") })
+  let got: Thing = work.wait()
+  assert_eq(got.name, "done")
+  assert_eq([seen.receive() ?? "", seen.receive() ?? ""], ["InProgress 40 false", "Succeeded -1 true"])
+  assert_eq(http.sent().map(fn(q) => q.url.replace(BASE, "")), ["/thing?api-version=1", "/op?t=1", "/op?t=1", "/thing?api-version=1"])
+
+  // POST: the result is where Location says, or where the state says, or nowhere.
+  http.fake_with(steps({
+    "thing": [said(202, "", {"Operation-Location": "/op", "Location": "{BASE}/result"})],
+    "op": [said(200, '{"status":"succeeded"}', {})],
+    "result": [said(200, '{"name":"there"}', {})]
+  }))
+  let there: Thing = start(azure.Post)?.wait()
+  assert_eq(there.name, "there")
+  http.fake_with(steps({
+    "thing": [said(202, "", {"Operation-Location": "/op"})],
+    "op": [said(200, '{"status":"Succeeded","resourceLocation":"' + BASE + '/named"}', {})],
+    "named": [said(200, '{"name":"named"}', {})]
+  }))
+  let named: Thing = start(azure.Post)?.wait()
+  assert_eq(named.name, "named")
+}
+
+fn test_work_with_a_place() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(steps({
+    "thing": [said(202, "", {"Location": "{BASE}/op"})],
+    "op": [said(202, "", {}), said(204, "", {})]
+  }))
+  let work = start(azure.Delete)
+  assert_eq(work.progress()?.done, false)
+  assert_eq(work.finish()?.done, true)
+  let nothing: Thing = work.wait()
+  assert_eq(nothing.name, "")
+}
+
+fn test_work_with_a_state() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(steps({
+    "thing": [said(201, '{"properties":{"provisioningState":"Creating"}}', {}), said(200, '{"name":"made","properties":{"provisioningState":"Succeeded"}}', {})]
+  }))
+  let got: Thing = start(azure.Put)?.wait()
+  assert_eq(got.name, "made")
+
+  // Done at once.
+  http.fake_with(steps({"thing": [said(200, '{"name":"at once"}', {})]}))
+  let work = start(azure.Put)
+  assert_eq(work.progress()?.done, true)
+  let once: Thing = work.wait()
+  assert_eq(once.name, "at once")
+  assert_eq(http.sent().len(), 1)
+}
+
+fn test_work_that_fails() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(steps({
+    "thing": [said(202, "", {"Azure-AsyncOperation": "/op"})],
+    "op": [said(200, '{"status":"Failed","error":{"code":"Quota","message":"too many"}}', {})]
+  }))
+  pretend.assert_has(pretend.failure(start(azure.Post)?.finish()), "Failed: azure: management.azure.com: the work failed: too many [Quota]")
+  http.fake_with(steps({
+    "thing": [said(202, "", {"Azure-AsyncOperation": "/op"})],
+    "op": [said(200, "\{\}", {})]
+  }))
+  pretend.assert_has(pretend.failure(start(azure.Post)?.finish()), "the answer about the work has no status")
+
+  http.fake_with(steps({
+    "thing": [said(202, "", {"Location": "/op"})],
+    "op": [said(202, "", {})]
+  }))
+  pretend.assert_has(pretend.failure(start(azure.Post)?.within(20).finish()), "Unavailable: azure: management.azure.com: still working on it after 20 ms")
+  http.fake_with(steps({"thing": [said(200, "[]", {})]}))
+  let wrong: Thing! = start(azure.Post)?.wait()
+  pretend.assert_has(pretend.failure(wrong), "what came of the work isn't what was expected")
+}
+
+// The addresses of the work are the answer's: none may lead elsewhere.
+fn test_work_that_leads_away() -> ! {
+  let _ = pretend.clean()
+  for name in ["Azure-AsyncOperation", "Operation-Location", "Location"] {
+    http.fake_with(steps({"thing": [said(202, "", {name: "https://evil.example/op"})]}))
+    pretend.assert_has(pretend.failure(start(azure.Post)), "Forbidden: azure: management.azure.com: the work's state is on another server")
+    assert_eq(http.sent().len(), 1)
+  }
+  http.fake_with(steps({"thing": [said(202, "", {"Operation-Location": "/op", "Location": "https://evil.example/op"})]}))
+  pretend.assert_has(pretend.failure(start(azure.Post)), "the result is on another server")
+  http.fake_with(steps({
+    "thing": [said(202, "", {"Operation-Location": "/op"})],
+    "op": [said(200, '{"status":"Succeeded","resourceLocation":"https://evil.example/x"}', {})]
+  }))
+  let got: Thing! = start(azure.Post)?.wait()
+  pretend.assert_has(pretend.failure(got), "the result is on another server")
+}
+
+fn test_a_ticket() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(steps({
+    "thing": [said(202, "", {"Location": "{BASE}/op"})],
+    "op": [said(200, '{"name":"later"}', {})]
+  }))
+  let ticket = start(azure.Post)?.ticket()
+  let got: Thing = arm()?.operation(ticket)?.wait()
+  assert_eq(got.name, "later")
+  for bad in ["", "\{\}", '{"way":"x","poll":"/","result":""}', '{"way":"done","poll":"/","result":""}'] {
+    pretend.assert_has(pretend.failure(arm()?.operation(bad)), "Invalid: azure: ")
+  }
+  pretend.assert_has(pretend.failure(arm()?.operation('{"way":"location","poll":"https://evil.example/","result":""}')), "Forbidden: ")
+}
+
+// ================================================================ the client
+
+fn test_certificates_and_a_name() -> ! {
+  let home = pretend.clean()
+  http.fake_with(fn(_s) => http.text("\{\}"))
+  var c = pretend.quick()
+  c.agent = "montreal-shop/1.4"
+  c.ca_file = "{home}/ca.pem"
+  c.certificate = "{home}/me.pem"
+  c.certificate_key = "{home}/me.key"
+  let s = azure.session_as(azure.app_with_secret(pretend.TENANT, pretend.CLIENT, pretend.SECRET)?, c)
+  http.fake_with(fn(_s) => http.text('{"access_token":"x"}'))
+  let _ = s.token(azure.KeyVault) catch _ { azure.Token("") }
+  let _ = azure.session_with_token("x", c)?.service(azure.ResourceManager)?.request(azure.Get, "/a").send()
+  assert_eq(pretend.header(http.sent()[0], "user-agent").starts_with("montreal-shop/1.4 azure-binx/"), true)
+}

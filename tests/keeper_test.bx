@@ -1,0 +1,240 @@
+// Keeping tokens: once for everybody, renewed before the end, and sources that fail,
+// crash or never answer.
+
+import azure
+import http
+import shared
+import tests.pretend
+import time
+import tokens.source.{Want}
+import tokens.keeper.{start}
+import tokens.token
+
+fn in_seconds(n: Int) -> Int {
+  time.now().unix() + n
+}
+
+// A source that counts, and gives tokens that live `lives` seconds.
+fn counting(count: shared.Number, lives: Int, takes_ms: Int) -> azure.Token! {
+  let n = count.add(1)
+  time.sleep(takes_ms)
+  azure.Token("t{n}", in_seconds(lives))
+}
+
+fn ask(s: azure.Session, out: Channel[String]) {
+  match s.token(azure.KeyVault) {
+    ok(t) -> out.send(t.text)
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn ask_storage(s: azure.Session, out: Channel[String]) {
+  match s.token(azure.StorageData) {
+    ok(t) -> out.send(t.text)
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn test_asked_once_for_everybody() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  let s = azure.session_from_function(fn(_scopes) => counting(count, 3600, 50), pretend.quick())
+  let out: Channel[String] = channel(50)
+  for _ in 0..50 {
+    spawn ask(s, out)
+  }
+  for _ in 0..50 {
+    assert_eq(out.receive() ?? "", "t1")
+  }
+  assert_eq(count.get(), 1)
+
+  // For another service it's another token.
+  assert_eq(s.token(azure.StorageData)?.text, "t2")
+  assert_eq(s.token(azure.KeyVault)?.text, "t1")
+  s.close()
+}
+
+// Near its end, the old one is given while the new one is on its way.
+fn test_renewed_before_the_end() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  var settings = pretend.quick()
+  let k = start(source_of(count, 2), settings)
+  let want = Want("a", settings: settings)
+  assert_eq(k.token(want)?.text, "t1")
+
+  // Its good part is three quarters of two seconds, in whole seconds.
+  time.sleep(2_100)
+  let next = k.token(want)
+  assert_eq(next.text == "t1", false)
+  k.close()
+
+  // With a life long enough to see it. It ends 7 to 8 seconds from now, because ends are
+  // whole seconds, and its good part is 6.
+  settings.refresh_before_seconds = 225
+  let long = start(source_of(count, 8), settings)
+  let first = long.token(want)?.text
+  time.sleep(6_050)
+  assert_eq(long.token(want)?.text, first)
+  for _ in 0..500 {
+    if long.token(want)?.text != first {
+      break
+    }
+    time.sleep(10)
+  }
+  assert_eq(long.token(want)?.text == first, false)
+  long.close()
+}
+
+type Counting implements azure.Source {
+  count: shared.Number
+  lives: Int
+
+  fn token(self, _want: azure.Want) -> azure.Token! {
+    counting(self.count, self.lives, 0)
+  }
+}
+
+fn source_of(count: shared.Number, lives: Int) -> Counting {
+  Counting(count, lives)
+}
+
+fn test_a_refused_token_is_replaced() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  let settings = pretend.quick()
+  let k = start(source_of(count, 3600), settings)
+  let want = Want("a", settings: settings)
+  assert_eq(k.token(want)?.text, "t1")
+  assert_eq(k.instead_of(want, "t1")?.text, "t2")
+
+  // Said again by somebody late: there's a newer one already.
+  assert_eq(k.instead_of(want, "t1")?.text, "t2")
+  assert_eq(count.get(), 2)
+  k.close()
+}
+
+fn broken(count: shared.Number, how: String) -> azure.Token! {
+  let n = count.add(1)
+  if how == "crash" {
+    let xs: List[Int] = []
+    print(xs[n])
+  }
+  if how == "hang" {
+    time.sleep(60_000)
+  }
+  Unavailable("no network ({n})")
+}
+
+fn test_a_failure_is_shared_for_a_moment() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  var settings = pretend.quick()
+  settings.token_rest_ms = 300
+  let s = azure.session_from_function(fn(_scopes) => broken(count, "fail"), settings)
+  for _ in 0..5 {
+    assert_eq(pretend.failure(s.token(azure.KeyVault)), "Unavailable: no network (1)")
+  }
+  time.sleep(350)
+  assert_eq(pretend.failure(s.token(azure.KeyVault)), "Unavailable: no network (2)")
+}
+
+fn test_a_source_that_crashes_or_hangs() -> ! {
+  let _ = pretend.clean()
+  var settings = pretend.quick()
+  settings.token_limit_ms = 100
+  let crash = azure.session_from_function(fn(_scopes) => broken(shared.number(0), "crash"), settings)
+  pretend.assert_has(pretend.failure(crash.token(azure.KeyVault)), "Failed: azure: getting a token crashed")
+  let hang = azure.session_from_function(fn(_scopes) => broken(shared.number(0), "hang"), settings)
+  assert_eq(pretend.failure(hang.token(azure.KeyVault)), "Unavailable: azure: getting a token took too long")
+}
+
+// A program that asks for a token for each customer doesn't fill the memory.
+fn test_a_limit_of_tokens() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  var settings = pretend.quick()
+  settings.max_tokens = 2
+  let k = start(source_of(count, 3600), settings)
+  for name in ["a", "b", "c"] {
+    let _ = k.token(Want(name, settings: settings))
+  }
+  assert_eq(count.get(), 3)
+
+  // The oldest was forgotten, the others weren't.
+  assert_eq(k.token(Want("b", settings: settings))?.text, "t2")
+  assert_eq(k.token(Want("c", settings: settings))?.text, "t3")
+  assert_eq(k.token(Want("a", settings: settings))?.text, "t4")
+
+  // While all of them are on their way, there's none to forget.
+  settings.max_tokens = 1
+  let slow = azure.session_from_function(fn(_scopes) => counting(shared.number(0), 3600, 100), settings)
+  let out: Channel[String] = channel(2)
+  spawn ask(slow, out)
+  spawn ask_storage(slow, out)
+  assert_eq(out.receive() ?? "", "t1")
+  assert_eq(out.receive() ?? "", "t1")
+}
+
+// A session whose token server always says this. The answer is ready before the session:
+// the process that keeps its tokens has only the answers that were there when it began.
+fn answered(body: String) -> azure.Session! {
+  http.fake_with(fn(_s) => http.text(body))
+  azure.session_as(azure.app_with_secret(pretend.TENANT, pretend.CLIENT, pretend.SECRET)?, pretend.quick())
+}
+
+// What a token server's silence says has no secret in it.
+fn test_a_token_server_that_doesnt_answer() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => Unavailable("no way to send {s.body}"))
+  let s = azure.session_as(azure.app_with_secret(pretend.TENANT, pretend.CLIENT, pretend.SECRET)?, pretend.quick())
+  let said = pretend.failure(s.token(azure.KeyVault))
+  pretend.assert_has(said, "gave no answer to use: no way to send")
+  pretend.assert_lacks(said, pretend.SECRET)
+  assert_eq(http.sent().len(), 5)
+}
+
+fn left(body: String) -> Int! {
+  let t = answered(body)?.token(azure.KeyVault)
+  t.seconds_left() ?? 0
+}
+
+fn test_times_that_cant_be() -> ! {
+  let _ = pretend.clean()
+
+  // Beyond any number of seconds: two days.
+  assert_eq(left('{"access_token": "a", "expires_in": 9223372036854775807}')? <= 172_800, true)
+  assert_eq(left('{"access_token": "a", "expires_on": 9223372036854775807}')? > 172_000, true)
+  assert_eq(left('{"access_token": "a"}')? > 3_000, true)
+  for body in ['{"access_token": "a", "expires_in": -5}', '{"access_token": "a", "expires_on": -9223372036854775807}'] {
+    pretend.assert_has(pretend.failure(left(body)), "Unavailable: azure: Microsoft Entra ID gave a token that has already ended")
+  }
+  assert_eq(azure.Token("x", 5).expired(), true)
+  pretend.assert_has(pretend.failure(azure.session_from_function(fn(_s) => azure.Token("x", 5), pretend.quick()).token(azure.KeyVault)), "Unauthorized: azure: a token that has already ended was given")
+}
+
+// Entra says when it wants to be asked again, and a token of a day is renewed at noon.
+fn test_when_the_server_says() -> ! {
+  let _ = pretend.clean()
+  let soon = token.of(token.Answer("a", expires_in: 3600, refresh_in: 1800), "x")
+  assert_eq(soon.renew_at - token.now(), 1800)
+  let late = token.of(token.Answer("a", expires_in: 3600, refresh_in: 9000), "x")
+  assert_eq(late.renew_at, 0)
+  let day = token.make("a", 86_400, "x")
+  assert_eq(day.renew_at - token.now(), 43_200)
+
+  let count = shared.number(0)
+  let s = azure.session_from_function(fn(_s) => renewed(count), pretend.quick())
+  assert_eq(s.token(azure.KeyVault)?.text, "t1")
+  time.sleep(1_100)
+  let _ = s.token(azure.KeyVault)
+  time.sleep(100)
+  assert_eq(s.token(azure.KeyVault)?.text, "t2")
+  s.close()
+}
+
+// It lives an hour, but its server wants another after a second.
+fn renewed(count: shared.Number) -> azure.Token! {
+  let n = count.add(1)
+  azure.Token("t{n}", in_seconds(3600), n == 1 ? in_seconds(1) : 0)
+}

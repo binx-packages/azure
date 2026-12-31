@@ -1,0 +1,217 @@
+// Clouds and their services, addresses, names, dates, and Azure's errors as failures.
+
+import azure
+import core.{addresses, clouds, dates, problems}
+import http
+import jsonvalue
+import tests.pretend
+import time
+
+// ================================================================ clouds
+
+let EVERY = [azure.StorageData, azure.KeyVault, azure.ManagedHsm, azure.ResourceManager, azure.MicrosoftGraph, azure.ServiceBus, azure.AppConfiguration, azure.SqlDatabase, azure.OpenSourceDatabase, azure.CognitiveServices, azure.SearchService, azure.LogAnalytics, azure.MonitorIngestion]
+
+fn audiences(cloud: azure.Cloud) -> List[String]! {
+  var out: List[String] = []
+  for api in EVERY {
+    out.push(clouds.place(api, cloud, none)?.audience)
+  }
+  out
+}
+
+fn test_what_tokens_are_for() -> ! {
+  assert_eq(audiences(azure.PublicCloud)?, [
+    "https://storage.azure.com",
+    "https://vault.azure.net",
+    "https://managedhsm.azure.net",
+    "https://management.azure.com",
+    "https://graph.microsoft.com",
+    "https://servicebus.azure.net",
+    "https://azconfig.io",
+    "https://database.windows.net",
+    "https://ossrdbms-aad.database.windows.net",
+    "https://cognitiveservices.azure.com",
+    "https://search.azure.com",
+    "https://api.loganalytics.io",
+    "https://monitor.azure.com"
+  ])
+  let government = audiences(azure.UsGovernment)
+  assert_eq(government[1], "https://vault.usgovcloudapi.net")
+  assert_eq(government[3], "https://management.usgovcloudapi.net")
+  assert_eq(government[4], "https://graph.microsoft.us")
+  let china = audiences(azure.ChinaCloud)
+  assert_eq(china[1], "https://vault.azure.cn")
+  assert_eq(china[4], "https://microsoftgraph.chinacloudapi.cn")
+
+  // No cloud's token is for a server of another one.
+  for i, one in government {
+    assert_eq(i == 0 or i == 5 or one != china[i], true)
+  }
+  assert_eq(clouds.place(azure.OwnApi("api://orders"), azure.PublicCloud, none)?.audience, "api://orders")
+  pretend.assert_has(pretend.failure(clouds.place(azure.OwnApi(""), azure.PublicCloud, none)), "Invalid: azure: an API is the address")
+  pretend.assert_has(pretend.failure(clouds.place(azure.OwnApi("a b"), azure.PublicCloud, none)), "Invalid: azure: an API is the address")
+}
+
+fn test_which_servers_belong() {
+  let names = ["vault.azure.net"]
+  assert_eq(clouds.belongs("shop.vault.azure.net", names), true)
+  assert_eq(clouds.belongs("vault.azure.net", names), true)
+  for other in ["evilvault.azure.net", "vault.azure.net.evil.example", "azure.net", ""] {
+    assert_eq(clouds.belongs(other, names), false)
+  }
+  assert_eq(clouds.belongs("", [""]), false)
+}
+
+// ================================================================ addresses
+
+fn test_servers() -> ! {
+  assert_eq(addresses.server_of("https://Shop.vault.azure.net/secrets", "x")?, "shop.vault.azure.net")
+  assert_eq(addresses.server_of("https://vault.example:8443", "x")?, "vault.example:8443")
+  assert_eq(addresses.server_of("http://127.0.0.1:26000/a", "x")?, "127.0.0.1:26000")
+  assert_eq(addresses.server_of("http://[::1]:80/a", "x")?, "[::1]:80")
+  for bad in [
+    "http://shop.vault.azure.net",
+    "ftp://x",
+    "",
+    "https://",
+    "https:///x",
+    "https://shop.vault.azure.net@evil.example",
+    "https://evil.example\\.vault.azure.net/",
+    "https://evil.example%2f.vault.azure.net/",
+    "https://shop.vault.azure.net/a b",
+    "https://é.example",
+    "http://localhost@evil.example/",
+    "http://localhost.evil.example/"
+  ] {
+    pretend.assert_has(pretend.failure(addresses.server_of(bad, "the address")), "Invalid: azure: the address ")
+  }
+  assert_eq(addresses.origin_of("https://A.example:443/x?y"), "https://a.example")
+  assert_eq(addresses.after_server("https://a.example"), "")
+  assert_eq(addresses.after_server("https://a.example?x=1"), "?x=1")
+  assert_eq(addresses.is_here("http://[::1]:7/"), true)
+}
+
+fn test_paths() -> ! {
+  assert_eq(azure.path('/subscriptions/{id}/groups/{group}/x', {"id": "1/2", "group": "été ?"})?, "/subscriptions/1%2F2/groups/%C3%A9t%C3%A9%20%3F/x")
+  assert_eq(azure.path('/{+scope}/roles', {"scope": "/subscriptions/1/a b"})?, "/subscriptions/1/a%20b/roles")
+  assert_eq(azure.path("/plain", {})?, "/plain")
+  for value in ["", ".", ".."] {
+    pretend.assert_has(pretend.failure(azure.path('/a/{x}', {"x": value})), "Invalid: azure: x ")
+    pretend.assert_has(pretend.failure(azure.path('/a/{+x}', {"x": "a/{value}/b"})), "Invalid: azure: x ")
+  }
+  pretend.assert_has(pretend.failure(azure.path("/a/\{x", {"x": "1"})), "has a \{ without its \}")
+}
+
+fn test_names() {
+  let check = fn(name: String) => pretend.failure_of(addresses.check_name(name, "the name", 3, 10, true))
+  assert_eq(check("abc-1"), pretend.WORKED)
+  for bad in ["ab", "abcdefghijk", "-abc", "abc-", "a--b", "aBc", "a.b", "a/b", "é12"] {
+    pretend.assert_has(check(bad), "Invalid: azure: the name has ")
+  }
+  pretend.assert_has(pretend.failure_of(addresses.check_name("a-bc", "the name", 3, 10, false)), "only small letters and digits")
+}
+
+fn test_dates() -> ! {
+  let t = time.parse("2015-06-26T23:39:12Z")
+  assert_eq(dates.header(t), "Fri, 26 Jun 2015 23:39:12 GMT")
+  assert_eq(dates.second(t), "2015-06-26T23:39:12Z")
+  assert_eq(dates.second_or_none(none), "")
+  for text in ["Fri, 26 Jun 2015 23:39:12 GMT", "2015-06-26T23:39:12Z", "2015-06-26T23:39:12.0000000Z"] {
+    match dates.read(text) {
+      some(got) -> assert_eq(got.unix(), t.unix())
+      none -> panic("{text} is a time")
+    }
+  }
+  for text in ["", "yesterday", "2015-T"] {
+    match dates.read(text) {
+      some(_) -> panic("{text} isn't a time")
+      none -> {}
+    }
+  }
+  match dates.from_seconds(9_223_372_036_854_775_807) {
+    some(_) -> panic("no such year")
+    none -> {}
+  }
+}
+
+// ================================================================ failures
+
+fn failed(body: String, status: Int) -> Error {
+  problems.of("blobs", http.text(body).status(status), ["hush-hush", "abc"])
+}
+
+fn test_the_forms_of_errors() {
+  let storage = failed("\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>BlobNotFound</Code><Message>The specified blob does not exist.\nRequestId:7\nTime:2026</Message></Error>", 404)
+  assert_eq(storage.message, "azure: blobs: The specified blob does not exist. [BlobNotFound]")
+  assert_eq(pretend.kind_of(storage), "NotFound")
+  assert_eq([storage.fields["status"] ?? "", storage.fields["code"] ?? ""], ["404", "BlobNotFound"])
+  assert_eq(azure.code(storage), azure.BlobNotFound)
+
+  let query = failed("<Error><Code>InvalidQueryParameterValue</Code><Message>No</Message><QueryParameterName>comp</QueryParameterName></Error>", 400)
+  assert_eq(query.fields["target"] ?? "", "comp")
+
+  let vault = failed('{"error":{"code":"Forbidden","message":"Not hush-hush today","innererror":{"code":"SecretDisabled","innererror":{"message":"x"}},"target":"name"}}', 403)
+  assert_eq(vault.message, "azure: blobs: Not [hidden] today [Forbidden]")
+  assert_eq(azure.code(vault), azure.SecretDisabled)
+  assert_eq(vault.fields["target"] ?? "", "name")
+
+  let older = failed('{"code":"SubscriptionNotFound","message":"No"}', 404)
+  assert_eq(azure.code(older), azure.SubscriptionNotFound)
+  let details = failed('{"error":{"code":"X","details":[{"code":"Y","message":"the first"}]}}', 400)
+  assert_eq(details.message, "azure: blobs: the first [X]")
+  assert_eq(azure.code(details), none)
+  let entra = failed('{"error":"invalid_grant"}', 400)
+  assert_eq(entra.message, "azure: blobs: status 400 [invalid_grant]")
+
+  // Anything else.
+  for body in ["", "<html><body>busy</body></html>", "<broken", "nothing", "[1]", "\{\}"] {
+    assert_eq(failed(body, 502).message, "azure: blobs: status 502")
+  }
+
+  // An answer to HEAD has no body.
+  let head = problems.of("blobs", http.text("").status(404).with_header("x-ms-error-code", "ContainerNotFound").with_header("x-ms-request-id", "r-1"), [])
+  assert_eq(azure.code(head), azure.ContainerNotFound)
+  assert_eq(head.fields["request_id"] ?? "", "r-1")
+}
+
+// A deep or a huge answer isn't read further, and a long text is cut in whole letters.
+fn test_hostile_errors() {
+  let deep = "<Error>" + "<a>".repeat(5_000)
+  assert_eq(failed(deep, 400).message, "azure: blobs: status 400")
+  assert_eq(failed('{"a":'.repeat(5_000), 400).message, "azure: blobs: status 400")
+  let bomb = "<!DOCTYPE x [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;\">]><Error><Code>&b;</Code></Error>"
+  pretend.assert_lacks(failed(bomb, 400).message, "aaaaaaaaaa")
+  let file = "<!DOCTYPE x [<!ENTITY a SYSTEM \"file:///etc/passwd\">]><Error><Code>&a;</Code></Error>"
+  pretend.assert_lacks(failed(file, 400).message, "root")
+
+  let long = failed('{"message":"' + "é".repeat(5_000) + '\\nX"}', 400).message
+  assert_eq(long.len() < 1_100, true)
+  assert_eq(long.ends_with("é..."), true)
+  assert_eq(problems.cut("a\r\nb"), "a  b")
+}
+
+fn test_kinds() {
+  for pair in [["401", "Unauthorized"], ["403", "Forbidden"], ["404", "NotFound"], ["410", "NotFound"], ["409", "Conflict"], ["412", "Conflict"], ["400", "Invalid"], ["413", "Invalid"], ["408", "Unavailable"], ["429", "Unavailable"], ["500", "Unavailable"], ["503", "Unavailable"], ["501", "Failed"], ["505", "Failed"], ["302", "Failed"]] {
+    assert_eq([pair[0], pretend.kind_of(failed("", pair[0].to_int() ?? 0))], pair)
+  }
+  assert_eq(pretend.kind_of(failed("<Error><Code>AuthenticationFailed</Code></Error>", 403)), "Unauthorized")
+  assert_eq(pretend.kind_of(failed('{"error":"temporarily_unavailable"}', 400)), "Unavailable")
+}
+
+fn test_how_long_to_wait() {
+  let with = fn(name: String, value: String, status: Int) -> String {
+    problems.of("x", http.text("").status(status).with_header(name, value), []).fields["retry_ms"] ?? "nothing"
+  }
+  assert_eq(with("Retry-After", "7", 429), "7000")
+  assert_eq(with("x-ms-retry-after-ms", "250", 503), "250")
+  assert_eq(with("retry-after-ms", "80", 429), "80")
+  assert_eq(with("retry-after-ms", "-5", 429), "nothing")
+  assert_eq(with("Retry-After", "soon", 429), "nothing")
+  assert_eq(with("Retry-After", "7", 404), "nothing")
+}
+
+fn test_work_that_failed() {
+  let e = problems.of_work("arm", jsonvalue.parse('{"code":"Quota","message":"too many"}') ?? jsonvalue.empty_object(), "Failed", "/op/1")
+  assert_eq(e.message, "azure: arm: the work failed: too many [Quota]")
+  assert_eq([e.fields["state"] ?? "", e.fields["operation"] ?? ""], ["Failed", "/op/1"])
+}

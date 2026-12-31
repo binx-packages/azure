@@ -86,7 +86,7 @@ fn of(a: Answer, who: String) -> Token! {
   let left = match a.expires_in {
     some(n) -> n
     none -> match a.expires_on {
-      some(moment) -> moment - now()
+      some(moment) -> (moment < 0 ? 0 : moment) - now()
       none -> USUAL_SECONDS
     }
   }
