@@ -1,0 +1,213 @@
+/*
+  grants: what a signed address lets its holder do, and until when ("shared access
+  signature", SAS). Whoever has the address has that right: no name, no password, and it
+  can't be taken back one by one. So it's for https only, and for at most 7 days, unless
+  you say otherwise.
+
+    let grant = azure.grant([azure.CanRead], 3600)
+    let address = blob.signed_address(grant)
+*/
+
+import core.addresses
+import core.dates
+import core.settings.{Settings}
+import time
+
+enum Right {
+  CanRead
+  CanAdd
+  CanCreate
+  CanWrite
+  CanDelete
+  CanDeleteVersions
+  CanDeleteForever
+  CanList
+  CanTag
+  CanFindByTags
+  CanMove
+  CanExecute
+  CanSetPolicy
+
+  // Queues: change a message, and take one.
+  CanUpdate
+  CanProcess
+
+  fn letter(self) -> String {
+    match self {
+      CanRead -> "r"
+      CanAdd -> "a"
+      CanCreate -> "c"
+      CanWrite -> "w"
+      CanDelete -> "d"
+      CanDeleteVersions -> "x"
+      CanDeleteForever -> "y"
+      CanList -> "l"
+      CanTag -> "t"
+      CanFindByTags -> "f"
+      CanMove -> "m"
+      CanExecute -> "e"
+      CanSetPolicy -> "i"
+      CanUpdate -> "u"
+      CanProcess -> "p"
+    }
+  }
+}
+
+// The orders that Azure wants the letters in, for each kind of address.
+let FOR_BLOBS = "racwdxyltmeif"
+let FOR_QUEUES = "raup"
+let FOR_ACCOUNTS = "rwdxylacuptfi"
+
+type Grant {
+  rights: List[Right] = []
+  seconds: Int = 0
+
+  // The name of a policy of the container or the queue, which says the rest.
+  private policy: String = ""
+  private starts: time.Time? = none
+  private addresses_: String = ""
+  private http_too: Bool = false
+  private scope: String = ""
+  private correlation: String = ""
+
+  // How a browser gets the blob, whatever is kept with it.
+  private shown: Map[String, String] = {}
+
+  // Good from this moment, instead of at once.
+  fn from(self, moment: time.Time) -> Grant {
+    var g = self
+    g.starts = moment
+    g
+  }
+
+  // Only from this address, or from this one to that one: "203.0.113.5-203.0.113.20".
+  fn only_from(self, ip: String) -> Grant {
+    var g = self
+    g.addresses_ = ip
+    g
+  }
+
+  // Also with http://, where everybody on the way sees the address and what it gets.
+  fn over_http_too(self) -> Grant {
+    var g = self
+    g.http_too = true
+    g
+  }
+
+  // With this encryption scope.
+  fn with_scope(self, name: String) -> Grant {
+    var g = self
+    g.scope = name
+    g
+  }
+
+  // An id for the storage account's log (only without the account's key).
+  fn with_correlation_id(self, id: String) -> Grant {
+    var g = self
+    g.correlation = id
+    g
+  }
+
+  // What a browser is told about the blob: "application/pdf", and
+  // "attachment; filename=\"carte.pdf\"". "" leaves what's kept with it.
+  fn shown_as(self, content_type: String, disposition: String) -> Grant {
+    self.show("rsct", content_type).show("rscd", disposition)
+  }
+
+  // The same for the cache, the encoding and the language.
+  fn shown_with(self, cache: String, encoding: String, language: String) -> Grant {
+    self.show("rscc", cache).show("rsce", encoding).show("rscl", language)
+  }
+
+  private fn show(self, name: String, value: String) -> Grant {
+    var g = self
+    if value != "" {
+      g.shown[name] = value
+    }
+    g
+  }
+
+  // ---------------------------------------------------------------- for the signature
+
+  // The fields of an address, checked. `order` is one of the texts above.
+  fn fields(self, order: String, settings: Settings) -> Map[String, String]! {
+    let now = time.now()
+    let begins = match self.starts {
+      some(t) -> t
+      none -> now
+    }
+    if self.policy == "" and (self.rights.len() == 0 or self.seconds <= 0) {
+      return Invalid("azure: a signed address says what it lets do, and for how many seconds: azure.grant([azure.CanRead], 3600)")
+    }
+    let most = settings.longest_grant_seconds
+    if most > 0 and self.seconds > most {
+      return Invalid("azure: a signed address for {self.seconds} seconds is longer than the {most} that are allowed: Settings(longest_grant_seconds: ...)")
+    }
+
+    let mine = self.rights.map(fn(r) => r.letter())
+    var letters = ""
+    for i in 0..order.len() {
+      let letter = order.slice(i, i + 1)
+      if mine.contains(letter) {
+        letters += letter
+      }
+    }
+    for r in self.rights {
+      if not order.contains(r.letter()) {
+        return Invalid("azure: {r} isn't a right for this kind of address")
+      }
+    }
+    for i in 0..self.addresses_.len() {
+      let b = self.addresses_.byte(i)
+      if not (b >= 48 and b <= 57 or b == 46 or b == 45) {
+        return Invalid("azure: a signed address can be only for IPv4 addresses, like 203.0.113.5")
+      }
+    }
+    for word in [self.policy, self.scope, self.correlation] {
+      if word != "" and (word.len() > 64 or addresses.has_blank(word)) {
+        return Invalid("azure: the names in a signed address have at most 64 letters, and no spaces")
+      }
+    }
+
+    {
+      "sp": letters,
+      "st": dates.second_or_none(self.starts),
+      "se": self.seconds > 0 ? dates.second(begins.add_seconds(self.seconds)) : "",
+      "si": self.policy,
+      "sip": self.addresses_,
+      "spr": self.http_too ? "https,http" : "https",
+      "ses": self.scope,
+      "scid": self.correlation,
+      "rscc": self.shown["rscc"] ?? "",
+      "rscd": self.shown["rscd"] ?? "",
+      "rsce": self.shown["rsce"] ?? "",
+      "rscl": self.shown["rscl"] ?? "",
+      "rsct": self.shown["rsct"] ?? ""
+    }
+  }
+
+  fn begins(self) -> time.Time {
+    match self.starts {
+      some(t) -> t
+      none -> time.now()
+    }
+  }
+}
+
+// These rights, for this many seconds from now.
+fn grant(rights: List[Right], seconds: Int) -> Grant {
+  Grant(rights, seconds)
+}
+
+// What a policy of the container or the queue says: taking the policy away ends every
+// address that was made with it.
+fn grant_by_policy(name: String) -> Grant {
+  Grant(policy: name)
+}
+
+// The letters of some rights, for a policy.
+fn letters(rights: List[Right], order: String) -> String! {
+  let g = Grant(rights, 60)
+  let all = g.fields(order, Settings())
+  all["sp"] ?? ""
+}

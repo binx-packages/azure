@@ -1,0 +1,57 @@
+/*
+  auth: how a call says who makes it, for each try anew: a token can end between two, and
+  a signature has the time in it.
+*/
+
+import core.dates
+import storage.key.{Going, StorageKey}
+import time
+
+private type Hidden {
+  #[Sensitive]
+  text: String
+}
+
+enum How {
+  // With a token for this service: "https://vault.azure.net/.default".
+  ByToken(scope: String)
+
+  // With a storage account's key.
+  ByKey(key: StorageKey)
+
+  // With the signature that is in an address: "sv=2025-11-05&sp=r&sig=...".
+  BySignature(query: Hidden)
+  ByNobody
+}
+
+fn by_signature(query: String) -> How {
+  BySignature(Hidden(query))
+}
+
+// What the address gets, beside the request's own parameters.
+fn query_of(how: How) -> String {
+  match how {
+    BySignature(q) -> q.text
+    _ -> ""
+  }
+}
+
+// What a message can't have in it: an answer can repeat the address.
+fn secrets_of(how: How) -> List[String] {
+  let whole = query_of(how)
+  var out = [whole]
+  for pair in whole.split("&") {
+    if pair.starts_with("sig=") {
+      out.push(pair.slice(4, pair.len()))
+    }
+  }
+  out
+}
+
+// The headers that sign a request with a key.
+fn signed(k: StorageKey, going: Going) -> Map[String, String] {
+  var g = going
+  let now = dates.header(time.now())
+  g.headers["x-ms-date"] = now
+  { "x-ms-date": now, "authorization": "SharedKey {k.account}:{k.sign(key.text_to_sign(k.account, g))}" }
+}

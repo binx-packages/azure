@@ -1,0 +1,167 @@
+/*
+  details: the metadata, tags and headers that go with something stored: checked, since
+  they become headers of a request.
+*/
+
+import http
+import url
+import xml
+
+// How a browser that opens the blob gets it. "" leaves one as it is.
+type Content {
+  // "application/pdf". For uploads, "" is application/octet-stream.
+  type: String = ""
+
+  // "gzip", when it was packed before.
+  encoding: String = ""
+
+  // "fr-CA".
+  language: String = ""
+
+  // "attachment; filename=\"carte.pdf\"".
+  disposition: String = ""
+
+  // "max-age=3600".
+  cache: String = ""
+
+  // Its MD5 in base64, to keep with it.
+  md5: String = ""
+
+  // As the headers that set them.
+  fn headers(self) -> Map[String, String] {
+    var out: Map[String, String] = {}
+    let words = [
+      ["x-ms-blob-content-type", self.type],
+      ["x-ms-blob-content-encoding", self.encoding],
+      ["x-ms-blob-content-language", self.language],
+      ["x-ms-blob-content-disposition", self.disposition],
+      ["x-ms-blob-cache-control", self.cache],
+      ["x-ms-blob-content-md5", self.md5]
+    ]
+    for w in words {
+      if w[1] != "" {
+        out[w[0]] = w[1]
+      }
+    }
+    out
+  }
+}
+
+/*
+  Metadata as headers. A name begins with a letter or _ and has only letters, digits and
+  _; it's kept in small letters. A value is plain ASCII, since it travels in a header: for
+  anything else, encode it.
+*/
+fn metadata(values: Map[String, String]) -> Map[String, String]! {
+  var out: Map[String, String] = {}
+  for name in values.keys() {
+    let clean = name.lower()
+    for i in 0..clean.len() {
+      let b = clean.byte(i)
+      let fine = b >= 97 and b <= 122 or b == 95 or i > 0 and b >= 48 and b <= 57
+      if not fine {
+        return Invalid("azure: the metadata name {name} can have letters, digits and _ only, and doesn't begin with a digit", {"metadata": name})
+      }
+    }
+    if clean == "" {
+      return Invalid("azure: a metadata name is empty")
+    }
+
+    let value = values[name] ?? ""
+    for i in 0..value.len() {
+      if value.byte(i) < 32 or value.byte(i) > 126 {
+        return Invalid("azure: the metadata {name} has something other than plain ASCII: encode it, with url.encode for example", {"metadata": name})
+      }
+    }
+    out["x-ms-meta-{clean}"] = value
+  }
+  out
+}
+
+fn metadata_of(r: http.Response) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  for h in r.headers {
+    let name = h.name.lower()
+    if name.starts_with("x-ms-meta-") {
+      out[name.slice(10, name.len())] = h.value
+    }
+  }
+  out
+}
+
+fn metadata_in(e: xml.Element?) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  match e {
+    some(e) -> {
+      for one in e.elements() {
+        out[one.name.local.lower()] = one.text()
+      }
+    }
+    none -> {}
+  }
+  out
+}
+
+// ================================================================ tags
+
+// Up to 10, for finding blobs in the whole account.
+private fn check_tags(tags: Map[String, String]) -> ! {
+  if tags.len() > 10 {
+    return Invalid("azure: a blob has at most 10 tags")
+  }
+  for name in tags.keys() {
+    let value = tags[name] ?? ""
+    if name == "" or name.len() > 128 or value.len() > 256 {
+      return Invalid("azure: a tag's name has 1 to 128 letters, and its value at most 256", {"tag": name})
+    }
+    let all = name + value
+    for i in 0..all.len() {
+      let b = all.byte(i)
+      let word = b >= 97 and b <= 122 or b >= 65 and b <= 90 or b >= 48 and b <= 57
+      if not word and not " +-./:=_".contains(all.slice(i, i + 1)) {
+        return Invalid("azure: a tag has letters and digits without accents, spaces, and + - . / : = _ only", {"tag": name})
+      }
+    }
+  }
+}
+
+// For the header of an upload.
+fn tags_header(tags: Map[String, String]) -> String! {
+  check_tags(tags)
+  var out: List[String] = []
+  for name in tags.keys() {
+    out.push("{url.encode(name)}={url.encode(tags[name] ?? "")}")
+  }
+  out.join("&")
+}
+
+fn tags_xml(tags: Map[String, String]) -> String! {
+  check_tags(tags)
+  var w = xml.writer()
+  w.declaration()
+  w.start("Tags", [])
+  w.start("TagSet", [])
+  for name in tags.keys() {
+    w.start("Tag", [])
+    w.element("Key", name)
+    w.element("Value", tags[name] ?? "")
+    w.end()
+  }
+  w.end()
+  w.end()
+  w.done()?
+}
+
+// The <Tags> of an answer.
+fn tags_in(e: xml.Element?) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  match e {
+    some(e) -> {
+      for tag in e.find_all("TagSet/Tag") {
+        out[tag.value("Key") ?? ""] = tag.value("Value") ?? ""
+      }
+    }
+    none -> {}
+  }
+  out
+}

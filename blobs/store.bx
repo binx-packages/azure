@@ -1,0 +1,172 @@
+/*
+  store: the blobs of a storage account.
+*/
+
+import blobs.batch.{Outcome}
+import blobs.blob.{Blob}
+import blobs.container.{Container}
+import blobs.choices.{Tier}
+import blobs.listing.{Containers, Tagged}
+import calls.service.{Service}
+import calls.session
+import core.dates
+import core.kinds
+import storage.account_settings.{ServiceSettings, Statistics}
+import storage.answers
+import storage.grants.{Grant}
+import storage.key
+import storage.sas.{DelegationKey, Target}
+import time
+import xml
+
+type AccountInfo {
+  // "Standard_LRS".
+  kind_of_copies: String
+
+  // "StorageV2".
+  kind: String
+
+  // Whether it has real folders (Data Lake).
+  has_folders: Bool
+}
+
+type Blobs {
+  service: Service
+  account: String
+
+  fn container(self, name: String) -> Container! {
+    container.check_name(name)
+    Container(self.service, self.account, name)
+  }
+
+  // The account's containers, a page at a time.
+  fn containers(self) -> Containers {
+    listing.containers(self.service)
+  }
+
+  // Blobs of the whole account by their tags, a page at a time:
+  // `blobs.find_by_tags("\"city\" = 'Laval'")`.
+  fn find_by_tags(self, question: String) -> Tagged {
+    listing.tagged(self.service.request(kinds.Get, "/").query("comp", "blobs").query("where", question))
+  }
+
+  // ================================================================ many at once
+
+  // Deletes up to 256 blobs in one request. Each has its own outcome.
+  fn delete_all(self, all: List[Blob]) -> List[Outcome]! {
+    batch.delete_all(self.service, all)
+  }
+
+  // Changes the tier of up to 256.
+  fn set_tier_of_all(self, all: List[Blob], tier: Tier) -> List[Outcome]! {
+    batch.set_tier_of_all(self.service, all, tier)
+  }
+
+  // ================================================================ the account
+
+  fn info(self) -> AccountInfo! {
+    let r = self.service.request(kinds.Get, "/").query("restype", "account").query("comp", "properties").send()
+    AccountInfo(
+      answers.header(r, "x-ms-sku-name"),
+      answers.header(r, "x-ms-account-kind"),
+      answers.is_true(answers.header(r, "x-ms-is-hns-enabled"))
+    )
+  }
+
+  // How the account keeps deleted blobs, answers browsers, writes logs...
+  fn settings(self) -> ServiceSettings! {
+    account_settings.get(self.service)
+  }
+
+  // Changes what's given; the rest stays.
+  fn set_settings(self, s: ServiceSettings) -> ! {
+    account_settings.set(self.service, s)
+  }
+
+  // The copy of the account in another region, to read when the first one is away. Only
+  // for accounts that have one.
+  fn secondary(self) -> Blobs {
+    var b = self
+    b.service = account_settings.secondary(self.service, self.account)
+    b
+  }
+
+  // How far behind that copy is.
+  fn statistics(self) -> Statistics! {
+    account_settings.statistics(self.secondary().service)
+  }
+
+  // ================================================================ signing addresses
+
+  // With the account's key, or with one that Azure gives for the session's token.
+  fn sign(self, target: Target, grant: Grant) -> String! {
+    let settings = self.service.session.settings
+    match self.service.how {
+      ByKey(k) -> sas.with_key(k, target, grant, grants.FOR_BLOBS, settings)?
+      ByToken(_) -> {
+        sas.check_version(settings.storage_version)
+        sas.with_delegation(self.delegation_key(grant)?, target, grant, grants.FOR_BLOBS, settings)?
+      }
+      BySignature(_) -> Invalid("azure: what a signed address opens can't be signed again")
+      ByNobody -> Invalid("azure: an address is signed with a key or a token, and this session has neither")
+    }
+  }
+
+  // The kept key when it lives long enough, or a new one.
+  private fn delegation_key(self, grant: Grant) -> DelegationKey! {
+    delegation_key(self.service, self.account, grant)
+  }
+}
+
+// The same for the queues.
+fn delegation_key(service: Service, account: String, grant: Grant) -> DelegationKey! {
+  let kept = session.delegations(service.session)
+  match kept.get(service.address) {
+    some(k) -> {
+      if sas.covers(k, grant) {
+        return k
+      }
+    }
+    none -> {}
+  }
+
+  let times = sas.wanted(grant)
+  var w = xml.writer()
+  w.declaration()
+  w.start("KeyInfo", [])
+  w.element("Start", times[0])
+  w.element("Expiry", times[1])
+  w.end()
+  let ask = service.request(kinds.Post, "/").query("restype", "service").query("comp", "userdelegationkey")
+  let r = answers.with_xml(ask, w.done()?).safe_to_repeat().send()
+  let root = answers.read(service.name, r, "UserDelegationKey")
+  let v = fn(name: String) => root.value(name) ?? ""
+  let made = key.storage_key(account, v("Value")) catch _ {
+    return Failed("azure: {service.name}: the key to sign with isn't one")
+  }
+  let from = dates.read(v("SignedStart"))
+  let to = dates.read(v("SignedExpiry"))
+  let got = DelegationKey(
+    v("SignedOid"),
+    v("SignedTid"),
+    v("SignedStart"),
+    v("SignedExpiry"),
+    v("SignedService"),
+    v("SignedVersion"),
+    made,
+    unix_of(from),
+    unix_of(to)
+  )
+  if kept.len() < 1_000 {
+    kept.put(service.address, got)
+  }
+  got
+}
+
+// 0 for a time that Azure didn't say: such a key signs one address, and isn't used again.
+private fn unix_of(t: time.Time?) -> Int {
+  match t {
+    some(t) -> t.unix()
+    none -> 0
+  }
+}

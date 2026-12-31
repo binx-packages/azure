@@ -1,0 +1,219 @@
+/*
+  container: where blobs are, "menus".
+*/
+
+import blobs.blob.{Blob}
+import blobs.choices.{PublicAccess}
+import blobs.listing.{Listing}
+import blobs.store.{Blobs}
+import calls.request.{Request}
+import calls.service.{Service}
+import core.addresses
+import core.kinds.{Method}
+import storage.answers.{Changed}
+import storage.conditions.{Conditions}
+import storage.details
+import storage.grants.{Grant}
+import storage.lease.{Lease, LeaseState}
+import storage.policies.{Policy}
+import storage.sas.{Target}
+import time
+
+type ContainerProperties {
+  etag: String = ""
+  modified: time.Time? = none
+  public_access: PublicAccess = choices.Private
+  lease: LeaseState = lease.Available
+  metadata: Map[String, String] = {}
+  has_immutability_policy: Bool = false
+  has_legal_hold: Bool = false
+  encryption_scope: String = ""
+}
+
+type Container {
+  service: Service
+  account: String
+  name: String
+  when: Conditions = Conditions()
+
+  // A blob in it: "carte.pdf", "2026/12/commandes.json".
+  fn blob(self, name: String) -> Blob! {
+    blob.check_name(name)
+    Blob(self, name)
+  }
+
+  fn address(self) -> String {
+    "{self.service.address}{self.path()}"
+  }
+
+  // ================================================================ only if
+
+  fn if_modified_since(self, moment: time.Time) -> Container {
+    var c = self
+    c.when.modified_since = moment
+    c
+  }
+
+  fn if_unmodified_since(self, moment: time.Time) -> Container {
+    var c = self
+    c.when.unmodified_since = moment
+    c
+  }
+
+  // As the one who has this lease.
+  fn with_lease(self, id: String) -> Container {
+    var c = self
+    c.when.lease = id
+    c
+  }
+
+  // ================================================================ the container
+
+  // Makes it. Conflict when it's there already. Nobody reads it without credentials.
+  fn create(self) -> Changed! {
+    self.create_with({}, choices.Private)
+  }
+
+  // The same with metadata, and maybe open to everybody.
+  fn create_with(self, metadata: Map[String, String], access: PublicAccess) -> Changed! {
+    let r = answers.with_headers(self.plain(kinds.Put, ""), details.metadata(metadata)?)
+    answers.changed(open_to(r, access).send()?)
+  }
+
+  // Makes it unless it's there. Says whether it was made now.
+  fn ensure(self) -> Bool! {
+    match self.create() {
+      ok(_) -> true
+      err(e) -> {
+        if (e.fields["code"] ?? "") != "ContainerAlreadyExists" {
+          return e
+        }
+        false
+      }
+    }
+  }
+
+  // Deletes it with every blob in it.
+  fn delete(self) -> ! {
+    let _ = self.ask(kinds.Delete, "").send()
+  }
+
+  // Brings back a deleted one, by the version that `blobs.containers()` shows, while the
+  // account still keeps it.
+  fn undelete(self, version: String) -> ! {
+    let r = self.plain(kinds.Put, "undelete").header("x-ms-deleted-container-name", self.name)
+    let _ = r.header("x-ms-deleted-container-version", version).send()
+  }
+
+  fn properties(self) -> ContainerProperties! {
+    let r = self.ask(kinds.Get, "").send()
+    let h = fn(name: String) => answers.header(r, name)
+    ContainerProperties(
+      h("etag"),
+      answers.date(r, "last-modified"),
+      PublicAccess.from(h("x-ms-blob-public-access")) catch _ { choices.Private },
+      LeaseState.from(h("x-ms-lease-state")) catch _ { lease.Available },
+      details.metadata_of(r),
+      answers.is_true(h("x-ms-has-immutability-policy")),
+      answers.is_true(h("x-ms-has-legal-hold")),
+      h("x-ms-default-encryption-scope")
+    )
+  }
+
+  fn exists(self) -> Bool! {
+    match self.properties() {
+      ok(_) -> true
+      err(e) -> match e.kind {
+        NotFound -> false
+        _ -> return e
+      }
+    }
+  }
+
+  // Replaces its metadata.
+  fn set_metadata(self, values: Map[String, String]) -> Changed! {
+    answers.changed(answers.with_headers(self.ask(kinds.Put, "metadata"), details.metadata(values)?).send()?)
+  }
+
+  // ================================================================ who may
+
+  // The policies that signed addresses can name.
+  fn policies(self) -> List[Policy]! {
+    let r = self.ask(kinds.Get, "acl").send()
+    policies.read(answers.read(self.service.name, r, "SignedIdentifiers")?)
+  }
+
+  // Replaces the policies, and says who may read without credentials.
+  fn set_policies(self, all: List[Policy], access: PublicAccess) -> Changed! {
+    let r = answers.with_xml(self.ask(kinds.Put, "acl"), policies.to_xml(all, grants.FOR_BLOBS)?)
+    answers.changed(open_to(r, access).send()?)
+  }
+
+  /*
+    An address that opens the container for whoever has it, for a while: its blobs, and
+    their list with CanList. `blob.signed_address` is safer, since it opens only one.
+  */
+  fn signed_address(self, grant: Grant) -> String! {
+    "{self.address()}?{self.signature(grant)?}"
+  }
+
+  // Only what goes after the ? of the address of any blob in it.
+  fn signature(self, grant: Grant) -> String! {
+    self.store().sign(Target("/blob/{self.account}/{self.name}", "c"), grant)
+  }
+
+  // ================================================================ lists
+
+  // Its blobs, a page at a time (blobs/listing.bx).
+  fn list(self) -> Listing {
+    listing.of(self)
+  }
+
+  // ================================================================ locks
+
+  // A lock for 15 to 60 seconds, or without an end (0): nobody else deletes the
+  // container meanwhile.
+  fn take_lease(self, seconds: Int) -> Lease! {
+    lease.take(self.plain(kinds.Put, "lease"), self.when, seconds)
+  }
+
+  fn lease(self, id: String) -> Lease {
+    lease.known(self.plain(kinds.Put, "lease"), id)
+  }
+
+  fn break_lease(self, seconds: Int) -> Int! {
+    lease.break_it(self.plain(kinds.Put, "lease"), self.when, seconds)
+  }
+
+  // ================================================================ for this package
+
+  fn store(self) -> Blobs {
+    Blobs(self.service, self.account)
+  }
+
+  fn path(self) -> String {
+    "/{self.name}"
+  }
+
+  fn ask(self, method: Method, comp: String) -> Request {
+    self.when.on(self.plain(method, comp))
+  }
+
+  fn plain(self, method: Method, comp: String) -> Request {
+    let r = self.service.request(method, self.path()).query("restype", "container")
+    comp == "" ? r : r.query("comp", comp)
+  }
+}
+
+private fn open_to(r: Request, access: PublicAccess) -> Request {
+  access == choices.Private ? r : r.header("x-ms-blob-public-access", access.text())
+}
+
+// Three containers have names of their own: the one without a name, the web site's, and
+// the logs'.
+fn check_name(name: String) -> ! {
+  match name {
+    "$root", "$web", "$logs", "$blobchangefeed" -> {}
+    _ -> addresses.check_name(name, "a container's name", 3, 63, true)
+  }
+}

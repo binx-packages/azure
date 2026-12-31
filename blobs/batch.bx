@@ -1,0 +1,106 @@
+/*
+  batch: up to 256 deletions or changes of tier in one request. Each is signed on its own
+  and has its own outcome: some can work while others don't.
+*/
+
+import blobs.blob.{Blob}
+import blobs.choices.{Tier}
+import calls.request.{Request}
+import calls.service.{Service}
+import core.ids
+import core.kinds
+import core.problems
+import http
+import storage.answers
+
+let MOST = 256
+
+type Outcome {
+  name: String
+
+  // `none` when it worked.
+  failure: Error? = none
+}
+
+fn delete_all(s: Service, all: List[Blob]) -> List[Outcome]! {
+  send(s, all, all.map(fn(b) => b.ask(kinds.Delete, "").header("x-ms-delete-snapshots", "include")))
+}
+
+fn set_tier_of_all(s: Service, all: List[Blob], tier: Tier) -> List[Outcome]! {
+  send(s, all, all.map(fn(b) => b.ask(kinds.Put, "tier").header("x-ms-access-tier", tier.text())))
+}
+
+private fn send(s: Service, blobs: List[Blob], all: List[Request]) -> List[Outcome]! {
+  if all.len() == 0 {
+    return []
+  }
+  if all.len() > MOST {
+    return Invalid("azure: at most {MOST} blobs in one request, not {all.len()}")
+  }
+  let boundary = "batch_{ids.new_id()}"
+  var parts: List[String] = []
+  for i, one in all {
+    parts.push("--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\nContent-ID: {i}\r\n\r\n")
+    parts.push("{request.as_text(one)?}\r\n")
+  }
+  parts.push("--{boundary}--\r\n")
+
+  let ask = s.request(kinds.Post, "/").query("comp", "batch")
+  let r = ask.text(parts.join(""), "multipart/mixed; boundary={boundary}").safe_to_repeat().send()
+  read(s, r, blobs)
+}
+
+/*
+  The answer has a part for each, with its number, in any order:
+
+    --batchresponse_...
+    Content-Type: application/http
+    Content-ID: 0
+
+    HTTP/1.1 202 Accepted
+    x-ms-request-id: ...
+*/
+private fn read(s: Service, r: http.Response, blobs: List[Blob]) -> List[Outcome]! {
+  let kind = answers.header(r, "content-type")
+  let at = kind.find("boundary=") ?? -1
+  if at < 0 {
+    return Failed("azure: {s.name}: the answer to a batch isn't one")
+  }
+  let boundary = kind.slice(at + 9, kind.len()).split(";")[0].replace("\"", "").trim()
+
+  let silent = Failed("azure: {s.name}: the answer doesn't say what became of it")
+  var out = blobs.map(fn(b) => Outcome(b.name, silent))
+  for part in r.body.replace("\r\n", "\n").split("--{boundary}") {
+    let halves = cut(part.trim_start())
+    let inner = cut(halves[1].trim_start())
+    let words = inner[0].split("\n")[0].split(" ")
+    let status = words.len() > 1 and words[0].starts_with("HTTP/") ? words[1].to_int() ?? 0 : 0
+    let number = header_in(halves[0], "content-id").to_int() ?? -1
+    if status > 0 and number >= 0 and number < blobs.len() {
+      var answer = http.text(inner[1]).status(status)
+      for name in ["x-ms-error-code", "x-ms-request-id"] {
+        answer = answer.with_header(name, header_in(inner[0], name))
+      }
+      out[number] = Outcome(blobs[number].name, status < 300 ? none : problems.of("{s.name}: {blobs[number].name}", answer, []))
+    } else if status > 299 {
+      // One failure for all of it: the batch itself wasn't right.
+      return problems.of(s.name, http.text(inner[1]).status(status), [])
+    }
+  }
+  out
+}
+
+// What's before the first empty line, and what's after it.
+private fn cut(text: String) -> List[String] {
+  let at = text.find("\n\n") ?? text.len()
+  [text.slice(0, at), text.slice(at < text.len() ? at + 2 : at, text.len())]
+}
+
+private fn header_in(lines: String, name: String) -> String {
+  for line in lines.split("\n") {
+    if line.lower().starts_with("{name}:") {
+      return line.slice(name.len() + 1, line.len()).trim()
+    }
+  }
+  ""
+}

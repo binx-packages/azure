@@ -1,0 +1,148 @@
+/*
+  pages: lists that Azure gives in parts. The type is yours, with the fields you want:
+
+    type Groups { value: List[Group] = [] }
+
+    var pages = arm.pages('/subscriptions/{id}/resourcegroups?api-version=2021-04-01')
+    while true {
+      let page: Groups? = pages.next()
+      match page {
+        some(p) -> show(p.value)
+        none -> break
+      }
+    }
+
+  Each page says where the next one is, as a whole address. It's asked only on the server
+  that was called: another one would get a token.
+*/
+
+import calls.request.{Request}
+import calls.service.{Service}
+import core.addresses
+import core.clouds
+import core.problems
+import json
+import jsonvalue
+
+fn of(request: Request) -> Pages {
+  Pages(request)
+}
+
+type Pages {
+  private request: Request
+  private next_mark: String = ""
+  private over: Bool = false
+  private given: Int = 0
+  private most: Int = 100_000
+
+  fn query(self, name: String, value: String) -> Pages {
+    var p = self
+    p.request = self.request.query(name, value)
+    p
+  }
+
+  // Goes on from a mark that `mark()` gave, maybe in another program.
+  fn starting_at(self, mark: String) -> Pages {
+    var p = self
+    p.next_mark = mark
+    p
+  }
+
+  // The most pages to ask for (100 000): then it's a failure, not a list that never ends.
+  fn at_most(self, pages: Int) -> Pages {
+    var p = self
+    p.most = pages
+    p
+  }
+
+  // Where the next page begins, "" at the beginning and at the end.
+  fn mark(self) -> String {
+    self.next_mark
+  }
+
+  // The next page, `none` after the last. After a failure, `next` asks for the same page
+  // again.
+  var fn next[T](self) -> T?! {
+    let body = match self.next_text()? {
+      some(body) -> body
+      none -> return none
+    }
+    let page: T = json.decode(body) catch e {
+      return Failed("azure: {self.request.service.name}: the page isn't what was expected: {problems.cut(e.message)}")
+    }
+    page
+  }
+
+  // The things of the next page, by the name that the list has: "value".
+  var fn next_items(self, name: String) -> List[jsonvalue.Value]?! {
+    let body = match self.next_text()? {
+      some(body) -> body
+      none -> return none
+    }
+    let tree = jsonvalue.parse(body) catch _ { jsonvalue.empty_object() }
+    (tree.get(name) ?? jsonvalue.empty_object()).items()
+  }
+
+  private var fn next_text(self) -> String?! {
+    if self.over {
+      return none
+    }
+    let name = self.request.service.name
+    if self.given >= self.most {
+      return Failed("azure: {name}: more than {self.most} pages", {"code": "PAGES"})
+    }
+
+    var ask = self.request
+    if self.next_mark != "" {
+      let place = same_place(self.request.service, self.next_mark, "the next page")
+      ask = place.service.request(self.request.method, place.path)
+    }
+    let r = ask.send()
+    let tree = jsonvalue.parse(r.body) catch _ {
+      return Failed("azure: {name}: the page isn't JSON")
+    }
+    let plain = problems.text(tree, "nextLink")
+    let next = plain == "" ? problems.text(tree, "@odata.nextLink") : plain
+    if next != "" and next == self.next_mark {
+      return Failed("azure: {name}: the list goes round: the next page is this one", {"code": "PAGES"})
+    }
+
+    self.given += 1
+    self.next_mark = next
+    self.over = next == ""
+    r.body
+  }
+}
+
+// A service and a path in it.
+type Spot {
+  service: Service
+  path: String
+}
+
+/*
+  Where an address in an answer leads, when that is a server of the same service: tokens
+  go with the call. `what` says in the failure what it was for.
+*/
+fn same_place(service: Service, address: String, what: String) -> Spot! {
+  if address.starts_with("/") and not address.starts_with("//") {
+    return Spot(service, address)
+  }
+  let origin = addresses.origin_of(address)
+  if origin == addresses.origin_of(service.address) {
+    return Spot(service, rooted(addresses.after_server(address)))
+  }
+
+  let server = addresses.server_of(address, "the address of {what}")
+  if not clouds.belongs(server, service.servers) or not address.starts_with("https://") {
+    return Forbidden("azure: {service.name}: {what} is on another server, {problems.cut(server)}: it gets no token", {"code": "OTHER_SERVER"})
+  }
+  var other = service
+  other.address = origin
+  other.name = server
+  Spot(other, rooted(addresses.after_server(address)))
+}
+
+private fn rooted(path: String) -> String {
+  path.starts_with("/") ? path : "/{path}"
+}

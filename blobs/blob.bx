@@ -1,0 +1,464 @@
+/*
+  blob: one blob, a file with its properties.
+
+    let menu = session.storage("montrealshop")?.blobs().container("menus")?.blob("carte.pdf")?
+    menu.upload().content_type("application/pdf").send_file("carte.pdf")
+    menu.save("copie.pdf")
+
+  What comes before the call says when it may happen:
+
+    menu.if_match(etag).delete()       only if nobody changed it
+    menu.if_new().put(data)            only if there's none yet
+    menu.with_lease(lease.id).delete()
+*/
+
+import base64
+import blobs.append.{AppendPart}
+import blobs.blocks.{Blocks}
+import blobs.container.{Container}
+import blobs.copying.{Copying}
+import blobs.download.{Download}
+import blobs.choices.{Hurry, Tier}
+import blobs.pages.{PagePart}
+import blobs.properties.{Copy, Properties}
+import blobs.upload.{Upload}
+import calls.request.{Request}
+import core.dates
+import core.kinds.{Method}
+import crypto
+import storage.answers.{Changed}
+import storage.conditions.{Conditions}
+import storage.details.{Content}
+import storage.grants.{Grant}
+import storage.lease.{Lease}
+import storage.sas.{Target}
+import time
+import url
+
+private type Hidden {
+  #[Sensitive]
+  text: String = ""
+}
+
+type Blob {
+  container: Container
+  name: String
+
+  // One of its snapshots or versions, "" for the blob as it is now.
+  snapshot: String = ""
+  version: String = ""
+  when: Conditions = Conditions()
+  private key: Hidden = Hidden()
+  private scope: String = ""
+
+  // Where it is, without any signature.
+  fn address(self) -> String {
+    let path = "{self.container.service.address}{self.path()}"
+    if self.snapshot != "" {
+      return "{path}?snapshot={url.encode(self.snapshot)}"
+    }
+    self.version == "" ? path : "{path}?versionid={url.encode(self.version)}"
+  }
+
+  // ================================================================ only if
+
+  // Only if it's still this version: Conflict when somebody changed it.
+  fn if_match(self, etag: String) -> Blob {
+    var b = self
+    b.when.if_match = etag
+    b
+  }
+
+  // Only if it's another version than this one: `azure.is_unchanged(e)` when it isn't.
+  fn if_none_match(self, etag: String) -> Blob {
+    var b = self
+    b.when.if_none_match = etag
+    b
+  }
+
+  // Only if there's no such blob yet: Conflict when there is.
+  fn if_new(self) -> Blob {
+    self.if_none_match("*")
+  }
+
+  // Only if there is one.
+  fn if_exists(self) -> Blob {
+    self.if_match("*")
+  }
+
+  fn if_modified_since(self, moment: time.Time) -> Blob {
+    var b = self
+    b.when.modified_since = moment
+    b
+  }
+
+  fn if_unmodified_since(self, moment: time.Time) -> Blob {
+    var b = self
+    b.when.unmodified_since = moment
+    b
+  }
+
+  // Only if its tags are like this: "\"city\" = 'Laval' AND \"year\" >= '2026'".
+  fn if_tags(self, question: String) -> Blob {
+    var b = self
+    b.when.if_tags = question
+    b
+  }
+
+  // As the one who has this lease.
+  fn with_lease(self, id: String) -> Blob {
+    var b = self
+    b.when.lease = id
+    b
+  }
+
+  // ================================================================ which
+
+  // The blob as it was when this snapshot was made.
+  fn at_snapshot(self, moment: String) -> Blob {
+    var b = self
+    b.snapshot = moment
+    b.version = ""
+    b
+  }
+
+  fn at_version(self, id: String) -> Blob {
+    var b = self
+    b.version = id
+    b.snapshot = ""
+    b
+  }
+
+  /*
+    Encrypts and decrypts it with a key of yours, of 32 bytes, that Azure doesn't keep.
+    Without that key, nobody ever reads it again.
+  */
+  fn with_own_key(self, key: Bytes) -> Blob! {
+    if key.len() != 32 {
+      return Invalid("azure: a key of your own has 32 bytes")
+    }
+    if not self.container.service.address.starts_with("https://") {
+      return Invalid("azure: a key of your own goes only with https")
+    }
+    var b = self
+    b.key = Hidden(base64.encode(key))
+    b
+  }
+
+  // Encrypts what's written with this encryption scope of the account.
+  fn with_scope(self, name: String) -> Blob {
+    var b = self
+    b.scope = name
+    b
+  }
+
+  // ================================================================ reading and writing
+
+  // Writes it, whole, of any size: see blobs/upload.bx for everything that can be said.
+  fn upload(self) -> Upload {
+    upload.of(self)
+  }
+
+  // Writes these bytes. A blob that's there already is replaced: `if_new()` says no.
+  fn put(self, data: Bytes) -> Changed! {
+    self.upload().send(data)
+  }
+
+  fn put_text(self, text: String) -> Changed! {
+    self.upload().content_type("text/plain; charset=utf-8").send(text.to_bytes())
+  }
+
+  // Reads it: see blobs/download.bx for ranges, pieces and progress.
+  fn download(self) -> Download {
+    download.of(self)
+  }
+
+  // All of it, in memory: at most the settings' `max_answer`.
+  fn bytes(self) -> Bytes! {
+    self.download().bytes()
+  }
+
+  // The same as text. Invalid when it isn't UTF-8.
+  fn text(self) -> String! {
+    match self.bytes()?.to_string() {
+      some(text) -> text
+      none -> Invalid("azure: {self.name} isn't UTF-8 text")
+    }
+  }
+
+  // Into a file, which appears only once it's complete.
+  fn save(self, path: String) -> Properties! {
+    self.download().save(path)
+  }
+
+  // The blocks of a blob that you put together yourself.
+  fn blocks(self) -> Blocks {
+    blocks.of(self)
+  }
+
+  // A blob that only grows: `blob.appending().create()`, then `.append(data)`.
+  fn appending(self) -> AppendPart {
+    append.of(self)
+  }
+
+  // A blob that's written anywhere, 512 bytes at a time.
+  fn paging(self) -> PagePart {
+    pages.of(self)
+  }
+
+  // ================================================================ about it
+
+  // Size, type, tier, metadata... without the content.
+  fn properties(self) -> Properties! {
+    properties.of(self.on_data(self.ask(kinds.Head, "")).send()?)
+  }
+
+  fn exists(self) -> Bool! {
+    match self.properties() {
+      ok(_) -> true
+      err(e) -> match e.kind {
+        NotFound -> false
+        _ -> return e
+      }
+    }
+  }
+
+  // How a browser gets it. What is "" here is taken away.
+  fn set_content(self, content: Content) -> Changed! {
+    self.changed(answers.with_headers(self.ask(kinds.Put, "properties"), content.headers()))
+  }
+
+  // Replaces its metadata.
+  fn set_metadata(self, values: Map[String, String]) -> Changed! {
+    self.changed(self.on_data(answers.with_headers(self.ask(kinds.Put, "metadata"), details.metadata(values)?)))
+  }
+
+  fn tags(self) -> Map[String, String]! {
+    let r = self.ask(kinds.Get, "tags").send()
+    details.tags_in(answers.read(self.container.service.name, r, "Tags")?)
+  }
+
+  // Replaces its tags, by which `blobs.find_by_tags` finds it.
+  fn set_tags(self, values: Map[String, String]) -> ! {
+    let _ = answers.with_xml(self.ask(kinds.Put, "tags"), details.tags_xml(values)?).send()
+  }
+
+  // Where it's kept, which decides what it costs. From the archive, it takes hours.
+  fn set_tier(self, tier: Tier) -> ! {
+    self.set_tier_with(tier, choices.Standard)
+  }
+
+  fn set_tier_with(self, tier: Tier, hurry: Hurry) -> ! {
+    let r = self.ask(kinds.Put, "tier").header("x-ms-access-tier", tier.text())
+    let _ = r.header("x-ms-rehydrate-priority", hurry.text()).send()
+  }
+
+  // The blob goes by itself after this many seconds, 0 for never. Only in accounts with
+  // folders (hierarchical namespace).
+  fn expire_in(self, seconds: Int) -> ! {
+    let r = self.ask(kinds.Put, "expiry").header("x-ms-expiry-option", seconds == 0 ? "NeverExpire" : "RelativeToNow")
+    let _ = (seconds == 0 ? r : r.header("x-ms-expiry-time", "{seconds * 1000}")).send()
+  }
+
+  // ================================================================ deleting
+
+  // Deletes it. One with snapshots is a Conflict: `delete_with_snapshots` takes both.
+  fn delete(self) -> ! {
+    let _ = self.ask(kinds.Delete, "").send()
+  }
+
+  fn delete_with_snapshots(self) -> ! {
+    let _ = self.ask(kinds.Delete, "").header("x-ms-delete-snapshots", "include").send()
+  }
+
+  // Only its snapshots.
+  fn delete_snapshots(self) -> ! {
+    let _ = self.ask(kinds.Delete, "").header("x-ms-delete-snapshots", "only").send()
+  }
+
+  // A snapshot or a version that was deleted, for good, where the account allows it.
+  fn delete_forever(self) -> ! {
+    let _ = self.ask(kinds.Delete, "").query("deletetype", "permanent").send()
+  }
+
+  // Brings back what was deleted, while the account still keeps it.
+  fn undelete(self) -> ! {
+    let _ = self.ask(kinds.Put, "undelete").send()
+  }
+
+  // ================================================================ keeping it as it is
+
+  // Nobody can change or delete it before this moment. `locked`: nor make that shorter,
+  // not even you.
+  fn keep_until(self, moment: time.Time, locked: Bool) -> ! {
+    let r = self.ask(kinds.Put, "immutabilityPolicies").header("x-ms-immutability-policy-until-date", dates.header(moment))
+    let _ = r.header("x-ms-immutability-policy-mode", locked ? "locked" : "unlocked").send()
+  }
+
+  // Takes that away, when it isn't locked.
+  fn stop_keeping(self) -> ! {
+    let _ = self.ask(kinds.Delete, "immutabilityPolicies").send()
+  }
+
+  // Nobody can change or delete it until the hold is taken off.
+  fn set_legal_hold(self, on: Bool) -> ! {
+    let _ = self.ask(kinds.Put, "legalhold").header("x-ms-legal-hold", "{on}").send()
+  }
+
+  // The blob as it is now, to come back to: gives the snapshot's name.
+  fn take_snapshot(self) -> String! {
+    self.take_snapshot_with({})
+  }
+
+  // The same with metadata of its own.
+  fn take_snapshot_with(self, metadata: Map[String, String]) -> String! {
+    let r = self.on_data(answers.with_headers(self.ask(kinds.Put, "snapshot"), details.metadata(metadata)?)).send()
+    answers.header(r, "x-ms-snapshot")
+  }
+
+  // ================================================================ copies
+
+  // From another address, which Azure reads itself (blobs/copying.bx).
+  fn copy_from(self, address: String) -> Copying {
+    copying.of(self, address)
+  }
+
+  /*
+    From another blob. One of another account, or with a token, is read with an address
+    that is signed for it, good for a day.
+  */
+  fn copy_of(self, other: Blob) -> Copying! {
+    let mine = self.container.service.how
+    let source = match mine {
+      ByKey(_) -> {
+        self.container.account == other.container.account ? other.address() : other.signed_address(grants.grant([grants.CanRead], 86_400))?
+      }
+      ByNobody -> other.address()
+      _ -> other.signed_address(grants.grant([grants.CanRead], 86_400))?
+    }
+    copying.of(self, source)
+  }
+
+  // How far the last copy is.
+  fn copy_state(self) -> Copy! {
+    self.properties().copy
+  }
+
+  // Waits for the copy to end, for at most this long. Failed when it did.
+  fn wait_for_copy(self, within_ms: Int) -> Copy! {
+    copying.wait(self, within_ms)
+  }
+
+  // Ends a copy that's still going on. What's there then is empty.
+  fn stop_copy(self, id: String) -> ! {
+    let r = self.ask(kinds.Put, "copy").query("copyid", id)
+    let _ = r.header("x-ms-copy-action", "abort").send()
+  }
+
+  // ================================================================ locks
+
+  // A lock for 15 to 60 seconds, or without an end (0). Conflict when somebody has it.
+  fn take_lease(self, seconds: Int) -> Lease! {
+    lease.take(self.plain(kinds.Put, "lease"), self.when, seconds)
+  }
+
+  // A lease that was taken before, by its id: to renew it or give it back.
+  fn lease(self, id: String) -> Lease {
+    lease.known(self.plain(kinds.Put, "lease"), id)
+  }
+
+  // Ends somebody else's, now (0) or after some seconds. Gives how many are left.
+  fn break_lease(self, seconds: Int) -> Int! {
+    lease.break_it(self.plain(kinds.Put, "lease"), self.when, seconds)
+  }
+
+  // ================================================================ signed addresses
+
+  /*
+    An address that opens this blob for whoever has it, for a while:
+
+      let address = blob.signed_address(azure.grant([azure.CanRead], 3600))
+
+    It's signed with the account's key when the session has it; with a token, Azure is
+    asked for a key of a few hours, which needs a role such as "Storage Blob Delegator".
+  */
+  fn signed_address(self, grant: Grant) -> String! {
+    var kind = "b"
+    if self.snapshot != "" {
+      kind = "bs"
+    } else if self.version != "" {
+      kind = "bv"
+    }
+    let moment = self.snapshot + self.version
+    let target = Target("/blob/{self.container.account}/{self.container.name}/{self.name}", kind, moment)
+    let query = self.container.store().sign(target, grant)
+    let address = self.address()
+    "{address}{address.contains("?") ? "&" : "?"}{query}"
+  }
+
+  // ================================================================ for this package
+
+  fn path(self) -> String {
+    "{self.container.path()}/{encoded(self.name)}"
+  }
+
+  // A request about this blob, with its conditions.
+  fn ask(self, method: Method, comp: String) -> Request {
+    self.when.on(self.plain(method, comp))
+  }
+
+  // The same without them.
+  fn plain(self, method: Method, comp: String) -> Request {
+    var r = self.container.service.request(method, self.path())
+    if comp != "" {
+      r = r.query("comp", comp)
+    }
+    if self.snapshot != "" {
+      r = r.query("snapshot", self.snapshot)
+    }
+    self.version == "" ? r : r.query("versionid", self.version)
+  }
+
+  // For what reads or writes the content: with your own key, or the scope.
+  fn on_data(self, request: Request) -> Request {
+    var r = request
+    if self.key.text != "" {
+      let print = base64.encode(crypto.sha256(base64.decode(self.key.text) ?? "".to_bytes()))
+      r = (
+        r
+        .header("x-ms-encryption-key", self.key.text)
+        .header("x-ms-encryption-key-sha256", print)
+        .header("x-ms-encryption-algorithm", "AES256")
+        .hide(self.key.text)
+      )
+    }
+    let writes = r.method != kinds.Get and r.method != kinds.Head
+    self.scope != "" and writes ? r.header("x-ms-encryption-scope", self.scope) : r
+  }
+
+  private fn changed(self, r: Request) -> Changed! {
+    answers.changed(r.send()?)
+  }
+}
+
+// ================================================================ names
+
+/*
+  A blob's name, with its / as they are: "2026/12/carte été.pdf". Parts that are . or ..
+  lead to another container in many servers, and are Invalid; and so with \, which some
+  read as /.
+*/
+fn check_name(name: String) -> ! {
+  if name == "" or name.len() > 4_096 {
+    return Invalid("azure: a blob's name has 1 to 1024 letters")
+  }
+  for part in name.replace("\\", "/").split("/") {
+    if part == "." or part == ".." {
+      return Invalid("azure: a blob's name can't have . or .. between /: it would lead somewhere else")
+    }
+  }
+}
+
+private fn encoded(name: String) -> String {
+  url.encode(name).replace("%2F", "/")
+}

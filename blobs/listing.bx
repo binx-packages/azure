@@ -1,0 +1,333 @@
+/*
+  listing: lists, a page at a time, however many blobs there are.
+
+    var pages = container.list().prefix("2026/").page_size(500)
+    while true {
+      match pages.next()? {
+        some(page) -> show(page.blobs)
+        none -> break
+      }
+    }
+
+  `first(n)` gives only that many, in one list.
+*/
+
+import blobs.container.{Container}
+import blobs.choices.{Extra, PublicAccess}
+import blobs.properties.{Properties}
+import calls.request.{Request}
+import calls.service.{Service}
+import core.dates
+import core.kinds
+import storage.answers
+import storage.details
+import storage.lease.{LeaseState}
+import time
+import url
+import xml
+
+// ================================================================ what all lists have
+
+// The turning of pages: marks, and a list that never ends.
+type Turner {
+  request: Request
+
+  // The name of the element that the answer has.
+  root: String
+  mark: String = ""
+  over: Bool = false
+  given: Int = 0
+  most: Int = 100_000
+
+  var fn next(self) -> xml.Element?! {
+    if self.over {
+      return none
+    }
+    let name = self.request.service.name
+    if self.given >= self.most {
+      return Failed("azure: {name}: more than {self.most} pages", {"code": "PAGES"})
+    }
+    let r = (self.mark == "" ? self.request : self.request.query("marker", self.mark)).send()
+    let root = answers.read(name, r, self.root)
+    let next = root.value("NextMarker") ?? ""
+    if next != "" and next == self.mark {
+      return Failed("azure: {name}: the list goes round: the next page is this one", {"code": "PAGES"})
+    }
+    self.given += 1
+    self.mark = next
+    self.over = next == ""
+    root
+  }
+}
+
+private fn check_page_size(n: Int) -> Int {
+  n < 1 ? 1 : (n > 5_000 ? 5_000 : n)
+}
+
+// ================================================================ blobs
+
+type Found {
+  name: String
+
+  // For `container.blob(name)?.at_snapshot(...)`, "" for the blob itself.
+  snapshot: String
+  deleted: Bool
+  properties: Properties
+  tags: Map[String, String]
+}
+
+type Page {
+  blobs: List[Found]
+
+  // With `by_folder`, what the names have before the next /: "2026/12/".
+  folders: List[String]
+}
+
+type Listing {
+  private turner: Turner
+
+  // Only the names that begin so: "2026/12/".
+  fn prefix(self, text: String) -> Listing {
+    self.with("prefix", text)
+  }
+
+  // Names as folders: only what is directly in the prefix, and the `folders` below it.
+  fn by_folder(self) -> Listing {
+    self.with("delimiter", "/")
+  }
+
+  // Beginning at this name, in the order of the alphabet.
+  fn from_name(self, name: String) -> Listing {
+    self.with("startFrom", name)
+  }
+
+  // More about each: `include([azure.WithMetadata, azure.WithTags])`.
+  fn include(self, extras: List[Extra]) -> Listing {
+    self.with("include", extras.map(fn(e) => e.text()).join(","))
+  }
+
+  // How many in each page, up to 5 000, which is what Azure gives by itself.
+  fn page_size(self, n: Int) -> Listing {
+    self.with("maxresults", "{check_page_size(n)}")
+  }
+
+  // Goes on from a mark that `mark()` gave, maybe in another program.
+  fn starting_at(self, mark: String) -> Listing {
+    var l = self
+    l.turner.mark = mark
+    l
+  }
+
+  // The most pages to ask for (100 000): then it's a failure, not a list that never ends.
+  fn at_most(self, pages: Int) -> Listing {
+    var l = self
+    l.turner.most = pages
+    l
+  }
+
+  private fn with(self, name: String, value: String) -> Listing {
+    var l = self
+    l.turner.request = self.turner.request.query(name, value)
+    l
+  }
+
+  // Where the next page begins, "" at the beginning and at the end.
+  fn mark(self) -> String {
+    self.turner.mark
+  }
+
+  // The next page, `none` after the last. After a failure, `next` asks for the same page
+  // again.
+  var fn next(self) -> Page?! {
+    let root = match self.turner.next()? {
+      some(r) -> r
+      none -> return none
+    }
+    let blobs = root.child("Blobs") ?? xml.element("Blobs")
+    Page(
+      blobs.children_named("Blob").map(found),
+      blobs.children_named("BlobPrefix").map(fn(e) => name_in(e))
+    )
+  }
+
+  // At most this many blobs, in one list.
+  fn first(self, n: Int) -> List[Found]! {
+    var pages = n < 5_000 ? self.page_size(n) : self
+    var out: List[Found] = []
+    while out.len() < n {
+      match pages.next()? {
+        some(page) -> out.append(page.blobs)
+        none -> break
+      }
+    }
+    out.truncate(n)
+    out
+  }
+}
+
+fn of(c: Container) -> Listing {
+  Listing(Turner(c.ask(kinds.Get, "list"), "EnumerationResults"))
+}
+
+private fn found(e: xml.Element) -> Found {
+  Found(
+    name_in(e),
+    e.value("Snapshot") ?? "",
+    answers.is_true(e.value("Deleted") ?? ""),
+    properties.in_list(e),
+    details.tags_in(e.child("Tags"))
+  )
+}
+
+// A name with letters that XML can't have comes with %.
+private fn name_in(e: xml.Element) -> String {
+  match e.child("Name") {
+    some(n) -> answers.is_true(n.attr("Encoded") ?? "") ? url.decode(n.text()) : n.text()
+    none -> ""
+  }
+}
+
+// ================================================================ containers
+
+type FoundContainer {
+  name: String
+  etag: String
+  modified: time.Time?
+  public_access: PublicAccess
+  lease: LeaseState
+  metadata: Map[String, String]
+
+  // For `container.undelete(version)`, with `include_deleted`.
+  deleted: Bool
+  version: String
+}
+
+type Containers {
+  private turner: Turner
+  private extras: List[String] = []
+
+  fn prefix(self, text: String) -> Containers {
+    var c = self
+    c.turner.request = self.turner.request.query("prefix", text)
+    c
+  }
+
+  fn with_metadata(self) -> Containers {
+    self.with("metadata")
+  }
+
+  // Those that were deleted and are still kept.
+  fn include_deleted(self) -> Containers {
+    self.with("deleted")
+  }
+
+  // $web, $logs and the others that Azure makes.
+  fn include_system(self) -> Containers {
+    self.with("system")
+  }
+
+  private fn with(self, extra: String) -> Containers {
+    var c = self
+    c.extras.push(extra)
+    c
+  }
+
+  fn page_size(self, n: Int) -> Containers {
+    var c = self
+    c.turner.request = self.turner.request.query("maxresults", "{check_page_size(n)}")
+    c
+  }
+
+  fn starting_at(self, mark: String) -> Containers {
+    var c = self
+    c.turner.mark = mark
+    c
+  }
+
+  fn at_most(self, pages: Int) -> Containers {
+    var c = self
+    c.turner.most = pages
+    c
+  }
+
+  fn mark(self) -> String {
+    self.turner.mark
+  }
+
+  var fn next(self) -> List[FoundContainer]?! {
+    if self.extras.len() > 0 {
+      self.turner.request = self.turner.request.query("include", self.extras.join(","))
+      self.extras = []
+    }
+    let root = match self.turner.next()? {
+      some(r) -> r
+      none -> return none
+    }
+    (root.child("Containers") ?? xml.element("Containers")).children_named("Container").map(
+      fn(e) => FoundContainer(
+        e.value("Name") ?? "",
+        e.value("Properties/Etag") ?? "",
+        dates.read(e.value("Properties/Last-Modified") ?? ""),
+        PublicAccess.from(e.value("Properties/PublicAccess") ?? "") catch _ { choices.Private },
+        LeaseState.from(e.value("Properties/LeaseState") ?? "") catch _ { lease.Available },
+        details.metadata_in(e.child("Metadata")),
+        answers.is_true(e.value("Deleted") ?? ""),
+        e.value("Version") ?? ""
+      )
+    )
+  }
+}
+
+fn containers(s: Service) -> Containers {
+  Containers(Turner(s.request(kinds.Get, "/").query("comp", "list"), "EnumerationResults"))
+}
+
+// ================================================================ by tags
+
+type FoundByTags {
+  container: String
+  name: String
+
+  // Only the tags that the question was about.
+  tags: Map[String, String]
+}
+
+type Tagged {
+  private turner: Turner
+
+  fn page_size(self, n: Int) -> Tagged {
+    var t = self
+    t.turner.request = self.turner.request.query("maxresults", "{check_page_size(n)}")
+    t
+  }
+
+  fn starting_at(self, mark: String) -> Tagged {
+    var t = self
+    t.turner.mark = mark
+    t
+  }
+
+  fn at_most(self, pages: Int) -> Tagged {
+    var t = self
+    t.turner.most = pages
+    t
+  }
+
+  fn mark(self) -> String {
+    self.turner.mark
+  }
+
+  var fn next(self) -> List[FoundByTags]?! {
+    let root = match self.turner.next()? {
+      some(r) -> r
+      none -> return none
+    }
+    (root.child("Blobs") ?? xml.element("Blobs")).children_named("Blob").map(
+      fn(e) => FoundByTags(e.value("ContainerName") ?? "", name_in(e), details.tags_in(e.child("Tags")))
+    )
+  }
+}
+
+fn tagged(r: Request) -> Tagged {
+  Tagged(Turner(r, "EnumerationResults"))
+}

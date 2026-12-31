@@ -1,0 +1,76 @@
+/*
+  blocks: a blob put together by hand: its pieces go first, in any order and from any
+  number of programs, and then one request says which of them it's made of.
+
+    let blocks = blob.blocks()
+    blocks.stage("part-001", first)
+    blocks.stage("part-002", second)
+    blob.upload().commit(["part-001", "part-002"])
+
+  `blob.upload()` does all that by itself.
+*/
+
+import base64
+import blobs.blob.{Blob}
+import blobs.upload
+import core.kinds
+import crypto
+import storage.answers
+import xml
+
+type Block {
+  id: String
+  size: Int
+
+  // Whether the blob has it already, or it only waits for a `commit`.
+  committed: Bool
+}
+
+type Blocks {
+  private blob: Blob
+
+  // Sends a block. All the ids of a blob have the same length, at most 64 letters. Azure
+  // forgets a block that nobody commits within a week.
+  fn stage(self, id: String, data: Bytes) -> ! {
+    check(id)
+    let r = self.blob.on_data(upload.leased(self.blob, "block")).query("blockid", base64.encode(id.to_bytes()))
+    let _ = r.header("content-md5", base64.encode(crypto.md5(data))).bytes(data, "application/octet-stream").send()
+  }
+
+  // A block that Azure reads from another address itself: `count` bytes from this one on.
+  fn stage_address(self, id: String, address: String, first: Int, count: Int) -> ! {
+    check(id)
+    let r = self.blob.on_data(upload.leased(self.blob, "block")).query("blockid", base64.encode(id.to_bytes()))
+    let _ = upload.source_range(upload.copy_source(r, address)?, first, count)?.send()
+  }
+
+  // The blocks that the blob has, and those that wait.
+  fn list(self) -> List[Block]! {
+    let r = self.blob.ask(kinds.Get, "blocklist").query("blocklisttype", "all").send()
+    let root = answers.read(self.blob.container.service.name, r, "BlockList")
+    var out = found(root, "CommittedBlocks", true)
+    out.append(found(root, "UncommittedBlocks", false))
+    out
+  }
+}
+
+private fn found(root: xml.Element, name: String, committed: Bool) -> List[Block] {
+  (root.child(name) ?? xml.element(name)).children_named("Block").map(
+    fn(e) => Block(plain(e.value("Name") ?? ""), answers.number(e.value("Size") ?? ""), committed)
+  )
+}
+
+// Other programs' ids may not be text: those stay as Azure writes them.
+private fn plain(id: String) -> String {
+  (base64.decode(id) ?? id.to_bytes()).to_string() ?? id
+}
+
+private fn check(id: String) -> ! {
+  if id == "" or id.len() > 64 {
+    return Invalid("azure: a block's id has 1 to 64 letters")
+  }
+}
+
+fn of(blob: Blob) -> Blocks {
+  Blocks(blob)
+}

@@ -1,0 +1,218 @@
+/*
+  vault: the secrets of a vault of Key Vault.
+
+    let vault = session.vault("montreal-shop")
+    let password = vault.get("database")?.value.reveal()
+
+  Each `set` makes a new version, and the older ones stay. A deleted secret is kept for
+  some days, and can be brought back meanwhile.
+*/
+
+import calls.pages.{Pages}
+import calls.request.{Request}
+import calls.service.{Service}
+import calls.session.{Session}
+import core.addresses
+import core.clouds
+import core.kinds.{Method}
+import core.problems
+import jsonvalue
+import vault.secret.{About, DeletedSecret, Secret, SecretText}
+
+type Vault {
+  service: Service
+
+  // ================================================================ one secret
+
+  // The newest version, with its value.
+  fn get(self, name: String) -> Secret! {
+    secret.read(self.call(self.ask(kinds.Get, "/secrets/{checked(name)?}"))?)
+  }
+
+  fn get_version(self, name: String, version: String) -> Secret! {
+    secret.read(self.call(self.ask(kinds.Get, "/secrets/{checked(name)?}/{checked(version)?}"))?)
+  }
+
+  // Writes a new version.
+  fn set(self, name: String, value: String) -> Secret! {
+    self.set_with(name, value, About())
+  }
+
+  // The same with a type, tags, and the times between which it's good.
+  fn set_with(self, name: String, value: String, about: About) -> Secret! {
+    if value == "" {
+      return Invalid("azure: the value of the secret {name} is empty")
+    }
+    let r = self.ask(kinds.Put, "/secrets/{checked(name)?}").json(secret.to_json(value, about)).hide(value)
+    secret.read(self.call(r)?)
+  }
+
+  // Changes what's said about a version, not its value. "" for the newest.
+  fn update(self, name: String, version: String, about: About) -> Secret! {
+    let which = version == "" ? "" : "/{checked(version)?}"
+    let r = self.ask(kinds.Patch, "/secrets/{checked(name)?}{which}").json(secret.to_json("", about))
+    secret.read(self.call(r.safe_to_repeat())?)
+  }
+
+  // ================================================================ lists
+
+  // Names and properties, a page at a time, without the values.
+  fn list(self) -> SecretPages {
+    SecretPages(self.ask(kinds.Get, "/secrets").pages())
+  }
+
+  // The versions of a secret, without the values.
+  fn versions(self, name: String) -> SecretPages! {
+    SecretPages(self.ask(kinds.Get, "/secrets/{checked(name)?}/versions").pages())
+  }
+
+  // The deleted ones that are still kept.
+  fn list_deleted(self) -> DeletedPages {
+    DeletedPages(self.ask(kinds.Get, "/deletedsecrets").pages())
+  }
+
+  // ================================================================ deleting
+
+  // Deletes a secret with all its versions. Azure takes some seconds, in which the name
+  // can't be used.
+  fn delete(self, name: String) -> DeletedSecret! {
+    secret.read_deleted(self.call(self.ask(kinds.Delete, "/secrets/{checked(name)?}"))?)
+  }
+
+  fn deleted(self, name: String) -> DeletedSecret! {
+    secret.read_deleted(self.call(self.ask(kinds.Get, "/deletedsecrets/{checked(name)?}"))?)
+  }
+
+  // Brings back a deleted secret with all its versions.
+  fn recover(self, name: String) -> Secret! {
+    secret.read(self.call(self.ask(kinds.Post, "/deletedsecrets/{checked(name)?}/recover").safe_to_repeat())?)
+  }
+
+  // Ends a deleted secret for good: nobody brings it back.
+  fn purge(self, name: String) -> ! {
+    let _ = self.ask(kinds.Delete, "/deletedsecrets/{checked(name)?}").send()
+  }
+
+  // ================================================================ copies
+
+  // The secret with all its versions, encrypted by Azure: only a vault of the same
+  // subscription and geography can read it.
+  fn backup(self, name: String) -> SecretText! {
+    let tree = self.call(self.ask(kinds.Post, "/secrets/{checked(name)?}/backup").safe_to_repeat())
+    let text = problems.text(tree, "value")
+    if text == "" {
+      return Failed("azure: {self.service.name}: the answer has no backup")
+    }
+    secret.hidden(text)
+  }
+
+  // Puts a backup back. Conflict when the name is there already.
+  fn restore(self, backup: SecretText) -> Secret! {
+    let body = jsonvalue.object().value("value", jsonvalue.string(backup.reveal())).done().encode()
+    secret.read(self.call(self.ask(kinds.Post, "/secrets/restore").json(body).hide(backup.reveal()))?)
+  }
+
+  // ---------------------------------------------------------------- calls
+
+  private fn ask(self, method: Method, path: String) -> Request {
+    self.service.request(method, path)
+  }
+
+  private fn call(self, r: Request) -> jsonvalue.Value! {
+    let got = r.send()
+    jsonvalue.parse(got.body) catch _ {
+      return Failed("azure: {self.service.name}: the answer isn't JSON")
+    }
+  }
+}
+
+// ================================================================ pages
+
+type SecretPages {
+  private pages: Pages
+
+  // Goes on from a mark that `mark()` gave.
+  fn starting_at(self, mark: String) -> SecretPages {
+    SecretPages(self.pages.starting_at(mark))
+  }
+
+  // How many in each page, up to 25, which is what Azure gives by itself.
+  fn page_size(self, n: Int) -> SecretPages {
+    SecretPages(self.pages.query("maxresults", "{n}"))
+  }
+
+  // The most pages to ask for (100 000): then it's a failure.
+  fn at_most(self, pages: Int) -> SecretPages {
+    SecretPages(self.pages.at_most(pages))
+  }
+
+  fn mark(self) -> String {
+    self.pages.mark()
+  }
+
+  // The next page, `none` after the last.
+  var fn next(self) -> List[Secret]?! {
+    let items = match self.pages.next_items("value")? {
+      some(items) -> items
+      none -> return none
+    }
+    var out: List[Secret] = []
+    for one in items {
+      out.push(secret.read(one)?)
+    }
+    out
+  }
+}
+
+type DeletedPages {
+  private pages: Pages
+
+  fn starting_at(self, mark: String) -> DeletedPages {
+    DeletedPages(self.pages.starting_at(mark))
+  }
+
+  fn at_most(self, pages: Int) -> DeletedPages {
+    DeletedPages(self.pages.at_most(pages))
+  }
+
+  fn mark(self) -> String {
+    self.pages.mark()
+  }
+
+  var fn next(self) -> List[DeletedSecret]?! {
+    let items = match self.pages.next_items("value")? {
+      some(items) -> items
+      none -> return none
+    }
+    var out: List[DeletedSecret] = []
+    for one in items {
+      out.push(secret.read_deleted(one)?)
+    }
+    out
+  }
+}
+
+// ================================================================ making one
+
+fn by_name(session: Session, name: String) -> Vault! {
+  addresses.check_name(name.lower(), "a vault's name", 3, 24, true)
+  at(session, "https://{name.lower()}.{session.settings.endpoints().vault}")
+}
+
+// At its whole address, which has to be one of Key Vault's: its token goes there.
+fn at(session: Session, address: String) -> Vault! {
+  Vault(session.service_at(clouds.KeyVault, address)?.with_version(session.settings.vault_version))
+}
+
+// A secret's name, or a version: letters, digits and hyphens.
+private fn checked(name: String) -> String! {
+  for i in 0..name.len() {
+    if not addresses.is_letter_or_digit(name.byte(i)) and name.byte(i) != 45 {
+      return Invalid("azure: a secret's name has only letters, digits and hyphens")
+    }
+  }
+  if name == "" or name.len() > 127 {
+    return Invalid("azure: a secret's name has 1 to 127 letters")
+  }
+  name
+}

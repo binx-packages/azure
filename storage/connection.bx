@@ -1,0 +1,109 @@
+/*
+  connection: a storage account in one text, as the portal gives it:
+
+    DefaultEndpointsProtocol=https;AccountName=montrealshop;AccountKey=...;EndpointSuffix=core.windows.net
+
+  `UseDevelopmentStorage=true` is Azurite on this computer, a storage account to develop
+  with.
+*/
+
+import core.addresses
+
+/*
+  The account that every Azurite has. Microsoft publishes its key, and it opens nothing
+  but an emulator:
+  https://learn.microsoft.com/azure/storage/common/storage-connect-azurite
+*/
+let LOCAL_ACCOUNT = "devstoreaccount1"
+let LOCAL_KEY = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+
+type Connection {
+  account: String = ""
+  #[Sensitive]
+  key: String = ""
+  #[Sensitive]
+  signature: String = ""
+  suffix: String = ""
+  places: Map[String, String] = {}
+}
+
+// No message says what's in the text: it has a key.
+fn read(text: String) -> Connection! {
+  var said: Map[String, String] = {}
+  for part in text.trim().split(";") {
+    if part.trim() != "" {
+      let at = part.find("=") ?? -1
+      if at <= 0 {
+        return Invalid("azure: a connection string has parts like AccountName=montrealshop, with ; between them")
+      }
+      said[part.slice(0, at).trim().lower()] = part.slice(at + 1, part.len()).trim()
+    }
+  }
+  if (said["usedevelopmentstorage"] ?? "").lower() == "true" {
+    return local("http://127.0.0.1")
+  }
+
+  let protocol = (said["defaultendpointsprotocol"] ?? "https").lower()
+  if protocol != "https" and protocol != "http" {
+    return Invalid("azure: the connection string's DefaultEndpointsProtocol is https")
+  }
+  let suffix = said["endpointsuffix"] ?? ""
+  var c = Connection(said["accountname"] ?? "", said["accountkey"] ?? "", said["sharedaccesssignature"] ?? "", suffix)
+  if c.signature.starts_with("?") {
+    c.signature = c.signature.slice(1, c.signature.len())
+  }
+  if c.key != "" and c.account == "" {
+    return Invalid("azure: the connection string has no AccountName")
+  }
+
+  for word in ["blob", "queue", "table", "file"] {
+    let place = said["{word}endpoint"] ?? ""
+    if place != "" {
+      let _ = addresses.server_of(place, "the connection string's {word} endpoint")
+      if place.contains("?") {
+        return Invalid("azure: an endpoint in the connection string has no parameters")
+      }
+      c.places[word] = addresses.without_slash(place)
+    }
+  }
+  if c.account == "" {
+    if c.places.len() == 0 {
+      return Invalid("azure: the connection string has neither an AccountName nor an endpoint")
+    }
+    c.account = account_in(c.places[c.places.keys()[0]] ?? "")
+  } else {
+    addresses.check_name(c.account, "the connection string's AccountName", 3, 24, false)
+  }
+
+  // Each request would go in the open, with what opens the account.
+  if protocol == "http" and c.places.len() == 0 {
+    return Invalid("azure: the connection string says http: everybody on the way would see what's sent. Write DefaultEndpointsProtocol=https")
+  }
+  if suffix != "" {
+    let _ = addresses.server_of("https://{suffix}", "the connection string's EndpointSuffix")
+  }
+  c
+}
+
+// Azurite, at this address, with the ports that it has by itself.
+fn local(address: String) -> Connection {
+  Connection(
+    LOCAL_ACCOUNT,
+    LOCAL_KEY,
+    places: {
+      "blob": "{address}:10000/{LOCAL_ACCOUNT}",
+      "queue": "{address}:10001/{LOCAL_ACCOUNT}",
+      "table": "{address}:10002/{LOCAL_ACCOUNT}"
+    }
+  )
+}
+
+// "montrealshop" of https://montrealshop.blob.core.windows.net, or the first part of the
+// path, which is how emulators have it.
+fn account_in(address: String) -> String {
+  let path = addresses.after_server(address).split("/")
+  if path.len() > 1 and path[1] != "" {
+    return path[1]
+  }
+  addresses.host_of(address).split(".")[0].replace("-secondary", "")
+}

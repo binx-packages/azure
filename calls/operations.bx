@@ -1,0 +1,241 @@
+/*
+  operations: work that takes Azure minutes. The call that begins it answers at once, and
+  says where to ask about it.
+
+    let work = arm.request(azure.Put, path).json(vault).start()
+    let made: MadeVault = work.within(600_000).wait()
+
+  Azure has four ways to say so, and all are known: an address in Azure-AsyncOperation or
+  Operation-Location, one in Location, or only a state in the answer
+  ("provisioningState").
+*/
+
+import calls.pages
+import calls.service.{Service}
+import core.kinds.{Method}
+import core.problems
+import http
+import json
+import jsonvalue
+import retry
+import time
+
+// How to ask about it.
+private enum Way {
+  // Its answer has a "status".
+  ByStatus = "status"
+
+  // Its answer is 202 until it's done.
+  ByLocation = "location"
+
+  // The thing itself says how far it is.
+  ByState = "state"
+
+  // It was done at once.
+  AtOnce = "done"
+}
+
+// How far the work is.
+type Progress {
+  done: Bool
+
+  // Azure's word: "InProgress", "Succeeded"...
+  state: String
+
+  // From 0 to 100, when the service says.
+  percent: Int?
+
+  // The last answer, as JSON.
+  answer: String
+
+  // How long Azure asks to wait before the next question, 0 when it doesn't say.
+  wait_ms: Int = 0
+}
+
+private type Ticket {
+  way: String
+  poll: String
+  result: String
+}
+
+type Operation {
+  service: Service
+  private way: Way
+
+  // Where to ask, and where the result is then ("" when it's in the last answer).
+  private poll: String
+  private result: String
+  private first: Progress? = none
+  private limit_ms: Int = 3_600_000
+  private pause_ms: Int = 1_000
+  private longest_ms: Int = 30_000
+  private tell: (fn(Progress))? = none
+
+  // The most to wait: an hour, unless you say. Azure goes on with the work.
+  fn within(self, ms: Int) -> Operation {
+    var o = self
+    o.limit_ms = ms
+    o
+  }
+
+  // The pause before asking again: the first, then half as much more each time, up to
+  // the longest. 1 second and 30, unless you say. When Azure says how long, that's it.
+  fn every(self, first_ms: Int, longest_ms: Int) -> Operation {
+    var o = self
+    o.pause_ms = first_ms > 0 ? first_ms : 1
+    o.longest_ms = longest_ms
+    o
+  }
+
+  // Calls `tell` with each answer, while waiting.
+  fn notice(self, tell: fn(Progress)) -> Operation {
+    var o = self
+    o.tell = tell
+    o
+  }
+
+  // A text to keep: `service.operation(ticket)` asks about the same work later, in
+  // another program too.
+  fn ticket(self) -> String {
+    json.encode(Ticket(self.way.text(), self.poll, self.result))
+  }
+
+  // Asks once. The failure of the work is a failure here too.
+  fn progress(self) -> Progress! {
+    match self.first {
+      some(p) -> {
+        if self.way == AtOnce {
+          return p
+        }
+      }
+      none -> {}
+    }
+    let place = pages.same_place(self.service, self.poll, "the work's state")
+    let r = place.service.request(kinds.Get, place.path).send()
+    read(self.service.name, self.way, self.poll, r)
+  }
+
+  // Waits until it's done.
+  fn finish(self) -> Progress! {
+    let end = time.now_ms() + self.limit_ms
+    var pause = self.pause_ms
+    var p = match self.first {
+      some(p) -> p
+      none -> self.progress()?
+    }
+    while true {
+      match self.tell {
+        some(tell) -> tell(p)
+        none -> {}
+      }
+      if p.done {
+        return p
+      }
+      let left = end - time.now_ms()
+      if left <= 0 {
+        return Unavailable("azure: {self.service.name}: still working on it after {self.limit_ms} ms", {"operation": self.ticket()})
+      }
+      let wanted = p.wait_ms > 0 ? p.wait_ms : pause
+      time.sleep(wanted < left ? wanted : left)
+      pause = pause + pause / 2 < self.longest_ms ? pause + pause / 2 : self.longest_ms
+      p = self.progress()?
+    }
+  }
+
+  // Waits until it's done, and gives what came of it as a type of yours.
+  fn wait[T](self) -> T! {
+    let p = self.finish()
+    var body = p.answer
+
+    // The state says where the thing is, or it's where it was asked for.
+    let tree = jsonvalue.parse(p.answer) catch _ { jsonvalue.empty_object() }
+    let named = self.way == ByStatus ? problems.text(tree, "resourceLocation") : ""
+    let at = named == "" ? self.result : named
+    if at != "" {
+      let place = pages.same_place(self.service, at, "the result")
+      body = place.service.request(kinds.Get, place.path).send()?.body
+    }
+    let value: T = json.decode(body == "" ? "\{\}" : body) catch e {
+      return Failed("azure: {self.service.name}: what came of the work isn't what was expected: {problems.cut(e.message)}")
+    }
+    value
+  }
+}
+
+// ================================================================ reading
+
+private fn state_in(r: http.Response, way: Way) -> String {
+  let tree = jsonvalue.parse(r.body) catch _ { jsonvalue.empty_object() }
+  if way == ByStatus {
+    return problems.text(tree, "status")
+  }
+  problems.text(tree.get("properties") ?? tree, "provisioningState")
+}
+
+private fn read(service: String, way: Way, address: String, r: http.Response) -> Progress! {
+  let tree = jsonvalue.parse(r.body) catch _ { jsonvalue.empty_object() }
+  let state = state_in(r, way)
+  match state.lower() {
+    "failed", "canceled", "cancelled" -> return problems.of_work(service, tree.get("error") ?? tree, state, address)
+    _ -> {}
+  }
+
+  let done = match way {
+    ByStatus -> {
+      if state == "" {
+        return Failed("azure: {service}: the answer about the work has no status")
+      }
+      state.lower() == "succeeded" or state.lower() == "completed"
+    }
+    ByLocation -> r.code != 202
+    _ -> state == "" or state.lower() == "succeeded"
+  }
+  let percent = tree.get("percentComplete") ?? tree.get("properties") ?? jsonvalue.string("")
+  Progress(done, state, percent.as_int(), r.body, retry.wait_of(r.header_of("retry-after") ?? "") ?? 0)
+}
+
+/*
+  What an answer to a call that began work says. The first of these that it has counts:
+  an address with a status, an address, a state, nothing (it's done).
+*/
+fn started(service: Service, method: Method, path: String, r: http.Response) -> Operation! {
+  let asked = r.header_of("azure-asyncoperation") ?? r.header_of("operation-location") ?? ""
+  let location = r.header_of("location") ?? ""
+
+  // PUT and PATCH: the thing itself has the result.
+  let itself = method == kinds.Put or method == kinds.Patch
+  if asked != "" {
+    return checked(Operation(service, ByStatus, asked, itself ? path : location))
+  }
+  if location != "" and r.code == 202 {
+    return checked(Operation(service, ByLocation, location, ""))
+  }
+  let state = state_in(r, ByState)
+  if itself and state != "" {
+    let first = read(service.name, ByState, path, r)
+    return Operation(service, ByState, path, "", first)
+  }
+  Operation(service, AtOnce, path, "", Progress(true, "Succeeded", none, r.body))
+}
+
+fn from_ticket(service: Service, text: String) -> Operation! {
+  let t: Ticket = json.decode(text) catch _ {
+    return Invalid("azure: this isn't a ticket that `ticket()` gave")
+  }
+  let way = Way.from(t.way) catch _ {
+    return Invalid("azure: this isn't a ticket that `ticket()` gave")
+  }
+  if way == AtOnce {
+    return Invalid("azure: that work was done at once: there's nothing to ask")
+  }
+  checked(Operation(service, way, t.poll, t.result))
+}
+
+// Both addresses are on the service's servers, before anything is sent.
+private fn checked(o: Operation) -> Operation! {
+  let _ = pages.same_place(o.service, o.poll, "the work's state")
+  if o.result != "" {
+    let _ = pages.same_place(o.service, o.result, "the result")
+  }
+  o
+}

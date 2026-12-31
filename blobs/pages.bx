@@ -1,0 +1,167 @@
+/*
+  pages: a blob that's written anywhere, in pages of 512 bytes, for disks and databases.
+
+    let disk = blob.paging()
+    disk.create(1_048_576)
+    disk.write(512, page)
+*/
+
+import base64
+import blobs.blob.{Blob}
+import blobs.copying
+import blobs.listing.{Turner}
+import blobs.properties.{Copy}
+import blobs.upload
+import calls.request.{Request}
+import core.kinds
+import crypto
+import storage.answers.{Changed}
+import storage.details.{Content}
+
+let PAGE = 512
+
+// A part that has something in it, or that was emptied since a snapshot.
+type Range {
+  first: Int
+
+  // The last byte, which is in it too.
+  last: Int
+  cleared: Bool = false
+}
+
+type PagePart {
+  private blob: Blob
+  private below: Int = -1
+  private at_most_: Int = -1
+  private exactly: Int = -1
+
+  // Only if the blob's own number is less than this, at most this, or this one.
+  fn if_sequence_below(self, n: Int) -> PagePart {
+    var p = self
+    p.below = n
+    p
+  }
+
+  fn if_sequence_at_most(self, n: Int) -> PagePart {
+    var p = self
+    p.at_most_ = n
+    p
+  }
+
+  fn if_sequence_is(self, n: Int) -> PagePart {
+    var p = self
+    p.exactly = n
+    p
+  }
+
+  // Makes it, with zeros: `size` is a multiple of 512.
+  fn create(self, size: Int) -> Changed! {
+    self.create_with(size, Content(), {}, {})
+  }
+
+  fn create_with(self, size: Int, content: Content, metadata: Map[String, String], tags: Map[String, String]) -> Changed! {
+    check(size, "the size")
+    var r = answers.with_headers(self.blob.on_data(self.blob.ask(kinds.Put, "")), content.headers())
+    r = answers.with_headers(r, details.metadata(metadata)?).header("x-ms-blob-type", "PageBlob")
+    if tags.len() > 0 {
+      r = r.header("x-ms-tags", details.tags_header(tags)?)
+    }
+    answers.changed(r.header("x-ms-blob-content-length", "{size}").send()?)
+  }
+
+  // Writes whole pages from this byte on, up to 4 MB.
+  fn write(self, first: Int, data: Bytes) -> Changed! {
+    let r = self.range(first, data.len())?.header("x-ms-page-write", "update")
+    let sum = base64.encode(crypto.md5(data))
+    answers.changed(r.header("content-md5", sum).bytes(data, "application/octet-stream").send()?)
+  }
+
+  // Writes `count` bytes of another address, which Azure reads itself.
+  fn write_address(self, first: Int, address: String, source_first: Int, count: Int) -> Changed! {
+    let r = upload.copy_source(self.range(first, count)?.header("x-ms-page-write", "update"), address)
+    answers.changed(upload.source_range(r, source_first, count)?.send()?)
+  }
+
+  // Makes these pages zeros, which cost nothing.
+  fn clear(self, first: Int, count: Int) -> Changed! {
+    answers.changed(self.range(first, count)?.header("x-ms-page-write", "clear").send()?)
+  }
+
+  // The parts that have something in them.
+  fn ranges(self) -> List[Range]! {
+    self.ranges_with(self.blob.ask(kinds.Get, "pagelist"))
+  }
+
+  // What changed since this snapshot.
+  fn changes_since(self, snapshot: String) -> List[Range]! {
+    self.ranges_with(self.blob.ask(kinds.Get, "pagelist").query("prevsnapshot", snapshot))
+  }
+
+  private fn ranges_with(self, r: Request) -> List[Range]! {
+    var turner = Turner(r, "PageList")
+    var out: List[Range] = []
+    while true {
+      let root = match turner.next()? {
+        some(root) -> root
+        none -> break
+      }
+      for e in root.elements() {
+        if e.name.local == "PageRange" or e.name.local == "ClearRange" {
+          out.push(Range(answers.number(e.value("Start") ?? ""), answers.number(e.value("End") ?? ""), e.name.local == "ClearRange"))
+        }
+      }
+    }
+    out
+  }
+
+  // Makes it larger, or cuts it.
+  fn resize(self, size: Int) -> Changed! {
+    check(size, "the size")
+    let r = self.blob.on_data(self.blob.ask(kinds.Put, "properties"))
+    answers.changed(r.header("x-ms-blob-content-length", "{size}").send()?)
+  }
+
+  // Sets the blob's own number, which is yours to use.
+  fn set_sequence(self, n: Int) -> Changed! {
+    let r = self.blob.ask(kinds.Put, "properties").header("x-ms-sequence-number-action", "update")
+    answers.changed(r.header("x-ms-blob-sequence-number", "{n}").send()?)
+  }
+
+  // Adds one to it.
+  fn next_sequence(self) -> Changed! {
+    answers.changed(self.blob.ask(kinds.Put, "properties").header("x-ms-sequence-number-action", "increment").tries(1).send()?)
+  }
+
+  // Copies from a snapshot of another page blob only what changed since the last such
+  // copy. Azure does it meanwhile: `blob.wait_for_copy`.
+  fn copy_changes_from(self, snapshot_address: String) -> Copy! {
+    let r = upload.copy_source(self.blob.ask(kinds.Put, "incrementalcopy"), snapshot_address)
+    copying.begun(r.send()?)
+  }
+
+  private fn range(self, first: Int, count: Int) -> Request! {
+    check(first, "the first byte")
+    check(count, "the number of bytes")
+    if count == 0 {
+      return Invalid("azure: a page blob is written in pages of {PAGE} bytes, at least one")
+    }
+    var r = self.blob.on_data(self.blob.ask(kinds.Put, "page")).header("x-ms-range", "bytes={first}-{first + count - 1}")
+    if self.below >= 0 {
+      r = r.header("x-ms-if-sequence-number-lt", "{self.below}")
+    }
+    if self.at_most_ >= 0 {
+      r = r.header("x-ms-if-sequence-number-le", "{self.at_most_}")
+    }
+    self.exactly >= 0 ? r.header("x-ms-if-sequence-number-eq", "{self.exactly}") : r
+  }
+}
+
+private fn check(n: Int, what: String) -> ! {
+  if n < 0 or n % PAGE != 0 {
+    return Invalid("azure: {what} is a multiple of {PAGE}, not {n}")
+  }
+}
+
+fn of(blob: Blob) -> PagePart {
+  PagePart(blob)
+}

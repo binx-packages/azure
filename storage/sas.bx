@@ -1,0 +1,175 @@
+/*
+  sas: the signatures of signed addresses, as Microsoft's documentation defines them for
+  each version of Storage's interface.
+*/
+
+import core.dates
+import core.settings.{Settings}
+import storage.key.{StorageKey}
+import storage.grants.{Grant}
+import time
+import url
+
+// The first version whose signatures are written here, and those that added something.
+let FIRST = "2020-12-06"
+let WITH_TENANT = "2025-07-05"
+let WITH_REQUEST = "2026-04-06"
+
+// What an address opens.
+type Target {
+  // "/blob/montrealshop/menus/carte.pdf", not encoded.
+  resource: String
+
+  // "b" a blob, "c" a container, "bs" a snapshot, "bv" a version, "" a queue.
+  kind: String = ""
+
+  // The snapshot, or the version.
+  moment: String = ""
+}
+
+// A key that Azure gives for a few days to whoever has a token, to sign addresses with.
+type DelegationKey {
+  object: String
+  tenant: String
+  starts: String
+  ends: String
+  service: String
+  version: String
+  key: StorageKey
+
+  // Seconds since 1970 between which it's good.
+  from: Int
+  to: Int
+}
+
+fn check_version(version: String) -> ! {
+  if version < FIRST {
+    return Invalid("azure: signed addresses are made for Storage's version {FIRST} or later, not {version}")
+  }
+}
+
+// With the account's key.
+fn with_key(k: StorageKey, t: Target, g: Grant, order: String, settings: Settings) -> String! {
+  let version = settings.storage_version
+  check_version(version)
+  var f = g.fields(order, settings)
+  if (f["scid"] ?? "") != "" {
+    return Invalid("azure: a correlation id goes only in an address that is signed without the account's key")
+  }
+  if t.kind == "" and (f["ses"] ?? "") != "" {
+    return Invalid("azure: an encryption scope is for blobs")
+  }
+
+  var lines = pick(f, ["sp", "st", "se"])
+  lines.push(t.resource)
+  lines.append(pick(f, ["si", "sip", "spr"]))
+  lines.push(version)
+  if t.kind != "" {
+    lines.push(t.kind)
+    lines.push(t.moment)
+    lines.append(pick(f, ["ses", "rscc", "rscd", "rsce", "rscl", "rsct"]))
+  }
+  f["sv"] = version
+  f["sr"] = t.kind
+  f["sig"] = k.sign(lines.join("\n"))
+  query(f)
+}
+
+// With a key that Azure gave for a token: nobody needs the account's.
+fn with_delegation(k: DelegationKey, t: Target, g: Grant, order: String, settings: Settings) -> String! {
+  let version = settings.storage_version
+  check_version(version)
+  var f = g.fields(order, settings)
+  if (f["si"] ?? "") != "" {
+    return Invalid("azure: an address by a policy needs the account's key")
+  }
+  if t.kind == "" and version < WITH_TENANT {
+    return Invalid("azure: an address of a queue without the account's key needs Storage's version {WITH_TENANT} or later")
+  }
+
+  var lines = pick(f, ["sp", "st", "se"])
+  lines.append([t.resource, k.object, k.tenant, k.starts, k.ends, k.service, k.version])
+  if t.kind != "" {
+    // Two that are for Data Lake, and the correlation id.
+    lines.append(["", "", f["scid"] ?? ""])
+  }
+  if version >= WITH_TENANT {
+    lines.append(["", ""])
+  }
+  lines.append(pick(f, ["sip", "spr"]))
+  lines.push(version)
+  if t.kind != "" {
+    lines.append([t.kind, t.moment, f["ses"] ?? ""])
+    if version >= WITH_REQUEST {
+      lines.append(["", ""])
+    }
+    lines.append(pick(f, ["rscc", "rscd", "rsce", "rscl", "rsct"]))
+  }
+
+  f["sv"] = version
+  f["sr"] = t.kind
+  f["skoid"] = k.object
+  f["sktid"] = k.tenant
+  f["skt"] = k.starts
+  f["ske"] = k.ends
+  f["sks"] = k.service
+  f["skv"] = k.version
+  f["sig"] = k.key.sign(lines.join("\n"))
+  query(f)
+}
+
+// For a whole account: `services` of "bqtf", `kinds` of "sco".
+fn for_account(k: StorageKey, services: String, kinds: String, g: Grant, order: String, settings: Settings) -> String! {
+  let version = settings.storage_version
+  check_version(version)
+  var f = g.fields(order, settings)
+  if (f["si"] ?? "") != "" or (f["scid"] ?? "") != "" {
+    return Invalid("azure: an account's signed address has no policy and no correlation id")
+  }
+
+  var lines = [k.account, f["sp"] ?? "", services, kinds]
+  lines.append(pick(f, ["st", "se", "sip", "spr"]))
+  lines.append([version, f["ses"] ?? "", ""])
+  f["sv"] = version
+  f["ss"] = services
+  f["srt"] = kinds
+  f["sig"] = k.sign(lines.join("\n"))
+  query(f)
+}
+
+private fn pick(f: Map[String, String], names: List[String]) -> List[String] {
+  names.map(fn(n) => f[n] ?? "")
+}
+
+private fn query(f: Map[String, String]) -> String {
+  var out: List[String] = []
+  for name in f.keys() {
+    let value = f[name] ?? ""
+    if value != "" {
+      out.push("{name}={url.encode(value)}")
+    }
+  }
+  out.join("&")
+}
+
+// ================================================================ keys for tokens
+
+// The most that such a key can live.
+let MOST_SECONDS = 604_800
+
+// Whether a key covers a grant.
+fn covers(k: DelegationKey, g: Grant) -> Bool {
+  k.from <= g.begins().unix() and k.to >= g.begins().unix() + g.seconds
+}
+
+// From when to when to ask for one: a little longer than the grant, so that the next
+// addresses use the same.
+fn wanted(g: Grant) -> List[String]! {
+  let now = time.now()
+  let end = g.begins().unix() + g.seconds
+  if end > now.unix() + MOST_SECONDS {
+    return Invalid("azure: an address that is signed without the account's key ends within 7 days")
+  }
+  let later = end + 3_600 < now.unix() + MOST_SECONDS ? end + 3_600 : end
+  [dates.second(now.add_seconds(-300)), dates.second(time.from_unix(later))]
+}

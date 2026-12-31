@@ -1,0 +1,61 @@
+/*
+  policies: up to five rules that a container or a queue keeps by name, for signed
+  addresses. Changing or removing one changes every address that names it, which is the
+  way to take addresses back.
+*/
+
+import core.dates
+import storage.grants.{Right}
+import time
+import xml
+
+type Policy {
+  name: String
+  rights: List[Right] = []
+  starts: time.Time? = none
+  ends: time.Time? = none
+
+  // The letters as Azure has them, when it was read.
+  letters: String = ""
+}
+
+fn to_xml(all: List[Policy], order: String) -> String! {
+  if all.len() > 5 {
+    return Invalid("azure: at most 5 policies")
+  }
+  var w = xml.writer()
+  w.declaration()
+  w.start("SignedIdentifiers", [])
+  for p in all {
+    if p.name == "" or p.name.len() > 64 {
+      return Invalid("azure: a policy's name has 1 to 64 letters")
+    }
+    w.start("SignedIdentifier", [])
+    w.element("Id", p.name)
+    w.start("AccessPolicy", [])
+    for pair in [["Start", dates.second_or_none(p.starts)], ["Expiry", dates.second_or_none(p.ends)]] {
+      if pair[1] != "" {
+        w.element(pair[0], pair[1])
+      }
+    }
+    if p.rights.len() > 0 {
+      w.element("Permission", grants.letters(p.rights, order)?)
+    }
+    w.end()
+    w.end()
+  }
+  w.end()
+  w.done()?
+}
+
+fn read(root: xml.Element) -> List[Policy] {
+  root.children_named("SignedIdentifier").map(
+    fn(e) => Policy(
+      e.value("Id") ?? "",
+      [],
+      dates.read(e.value("AccessPolicy/Start") ?? ""),
+      dates.read(e.value("AccessPolicy/Expiry") ?? ""),
+      e.value("AccessPolicy/Permission") ?? ""
+    )
+  )
+}

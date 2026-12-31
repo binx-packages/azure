@@ -1,0 +1,335 @@
+/*
+  upload: a file or data of any size.
+
+    let done = blob.upload()
+      .content_type("application/pdf")
+      .metadata({"season": "winter"})
+      .if_new()
+      .send_file("carte.pdf")
+
+  Up to the size of a block (8 MB) it's one request. Anything larger goes in blocks,
+  several at once, and the blob appears whole at the end, or not at all: a reader never
+  sees half of it. Each request has the MD5 of what it carries, which Azure compares with
+  what arrived.
+*/
+
+import base64
+import blobs.blob.{Blob}
+import blobs.choices.{Tier}
+import calls.content.{Content}
+import calls.request.{Request}
+import core.addresses
+import core.dates
+import core.kinds
+import crypto
+import storage.answers.{Changed}
+import storage.details
+import time
+
+// Azure's own limits.
+let MOST_BLOCKS = 50_000
+let LARGEST_BLOCK = 4_194_304_000
+
+type Upload {
+  private blob: Blob
+  private about: details.Content = details.Content()
+  private extra: Map[String, String] = {}
+  private tag_values: Map[String, String] = {}
+  private tier_text: String = ""
+  private kept: Map[String, String] = {}
+  private block: Int = 8_388_608
+  private parallel: Int = 4
+  private checks: Bool = true
+  private tell: (fn(Int, Int?))? = none
+
+  // ================================================================ what goes with it
+
+  // "application/pdf": how a browser shows it.
+  fn content_type(self, text: String) -> Upload {
+    var u = self
+    u.about.type = text
+    u
+  }
+
+  // Everything about how a browser gets it.
+  fn content(self, about: details.Content) -> Upload {
+    var u = self
+    u.about = about
+    u
+  }
+
+  fn metadata(self, values: Map[String, String]) -> Upload {
+    var u = self
+    u.extra = values
+    u
+  }
+
+  // Up to 10, by which `blobs.find_by_tags` finds it.
+  fn tags(self, values: Map[String, String]) -> Upload {
+    var u = self
+    u.tag_values = values
+    u
+  }
+
+  // How often it'll be read, which decides what it costs.
+  fn tier(self, tier: Tier) -> Upload {
+    var u = self
+    u.tier_text = tier.text()
+    u
+  }
+
+  // Nobody can change or delete it before this moment (see `blob.keep_until`).
+  fn keep_until(self, moment: time.Time, locked: Bool) -> Upload {
+    var u = self
+    u.kept = {
+      "x-ms-immutability-policy-until-date": dates.header(moment),
+      "x-ms-immutability-policy-mode": locked ? "locked" : "unlocked"
+    }
+    u
+  }
+
+  // Only if there's no such blob yet.
+  fn if_new(self) -> Upload {
+    var u = self
+    u.blob = self.blob.if_new()
+    u
+  }
+
+  // ================================================================ how
+
+  // The size of a block (8 MB): that much is in memory, for each of those that go at
+  // once. Files with more than 50 000 blocks get larger ones by themselves.
+  fn block_size(self, bytes: Int) -> Upload {
+    var u = self
+    u.block = bytes < 1 ? 1 : (bytes > LARGEST_BLOCK ? LARGEST_BLOCK : bytes)
+    u
+  }
+
+  // How many blocks go at once (4).
+  fn at_once(self, n: Int) -> Upload {
+    var u = self
+    u.parallel = n < 1 ? 1 : (n > 256 ? 256 : n)
+    u
+  }
+
+  // Sends no checksums. TLS still notices what changes on the way.
+  fn without_checksum(self) -> Upload {
+    var u = self
+    u.checks = false
+    u
+  }
+
+  // Calls `tell` with the bytes that arrived until now, and all of them when that's
+  // known.
+  fn progress(self, tell: fn(Int, Int?)) -> Upload {
+    var u = self
+    u.tell = tell
+    u
+  }
+
+  // ================================================================ sending
+
+  fn send(self, data: Bytes) -> Changed! {
+    self.all(content.Memory(data))
+  }
+
+  fn send_text(self, text: String) -> Changed! {
+    self.send(text.to_bytes())
+  }
+
+  fn send_file(self, path: String) -> Changed! {
+    self.all(content.FromPath(path))
+  }
+
+  // From a function that gives the next piece each time, of any size, and `none` at the
+  // end: something that's being made, or comes from somewhere else.
+  fn send_pieces(self, next: fn() -> Bytes?!) -> Changed! {
+    self.all(content.Pieces(next))
+  }
+
+  /*
+    From another address, which Azure reads itself: nothing goes through this program. Up
+    to 5000 MB. The address is public, or signed (`other.signed_address(grant)`).
+  */
+  fn send_address(self, address: String) -> Changed! {
+    let r = self.first_request().header("x-ms-blob-type", "BlockBlob")
+    answers.changed(copy_source(r, address)?.send()?)
+  }
+
+  // Puts the blob together from blocks that were sent with `blob.blocks()`, in this order.
+  fn commit(self, ids: List[String]) -> Changed! {
+    if ids.len() > MOST_BLOCKS {
+      return Invalid("azure: a blob has at most {MOST_BLOCKS} blocks")
+    }
+    var out = ["<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>"]
+    for id in ids {
+      out.push("<Latest>{base64.encode(id.to_bytes())}</Latest>")
+    }
+    out.push("</BlockList>")
+    let body = out.join("").to_bytes()
+    let r = self.dressed(self.blob.ask(kinds.Put, "blocklist"))
+    answers.changed(self.summed(r, body).bytes(body, "application/xml").send()?)
+  }
+
+  // ---------------------------------------------------------------- steps
+
+  private fn all(self, what: Content) -> Changed! {
+    var reader = content.open(what)
+    let got: Changed! = self.read_from(reader)
+    reader.close()
+    got
+  }
+
+  private fn read_from(self, from: content.Reader) -> Changed! {
+    var reader = from
+    let total = reader.total
+    var size = self.block
+    let least = ((total ?? 0) + MOST_BLOCKS - 1) / MOST_BLOCKS
+    if size < least {
+      size = least
+    }
+    if size > LARGEST_BLOCK {
+      return Invalid("azure: {self.blob.name} is larger than a blob can be")
+    }
+
+    // One request, when it fits.
+    let first = reader.next(size)
+    if first.len() < size or reader.at_end() {
+      let r = self.first_request().header("x-ms-blob-type", "BlockBlob")
+      let done = answers.changed(self.summed(r, first).bytes(first, "application/octet-stream").send()?)
+      self.say(first.len(), total)
+      return done
+    }
+    self.commit(self.in_blocks(first, reader, size)?)
+  }
+
+  // Sends the blocks, several at once, and gives their names in order.
+  private fn in_blocks(self, start: Bytes, from: content.Reader, first_size: Int) -> List[String]! {
+    // Two uploads of the same blob at the same time don't mix their blocks.
+    let mark = crypto.random_bytes(8).hex()
+    let results: Channel[Int!] = channel()
+    var reader = from
+    var size = first_size
+    var data = start
+    var ids: List[String] = []
+    var flying = 0
+    var done = 0
+    var more = true
+    var failed: Error? = none
+
+    while more or flying > 0 {
+      if more and flying < self.parallel {
+        let id = "{mark}-{"{ids.len()}".pad_left(6, "0")}"
+        ids.push(id)
+        spawn send_block(self, id, data, results)
+        flying += 1
+
+        // Nobody knows how long a stream is: its blocks grow, so that they're enough.
+        if (reader.total ?? -1) < 0 and ids.len() % 10_000 == 0 and size * 2 <= LARGEST_BLOCK {
+          size *= 2
+        }
+        match reader.next(size) {
+          ok(next) -> {
+            data = next
+            more = data.len() > 0
+          }
+          err(e) -> {
+            failed = e
+            more = false
+          }
+        }
+        if more and ids.len() >= MOST_BLOCKS {
+          failed = Invalid("azure: {self.blob.name} is larger than a blob can be")
+          more = false
+        }
+        continue
+      }
+      match results.receive() ?? block_lost(self.blob.name) {
+        ok(n) -> {
+          done += n
+          self.say(done, reader.total)
+        }
+        err(e) -> {
+          failed = e
+          more = false
+        }
+      }
+      flying -= 1
+    }
+    match failed {
+      some(e) -> return e
+      none -> ids
+    }
+  }
+
+  // One block. Sending it twice is sending it once.
+  fn block_of(self, id: String, data: Bytes) -> ! {
+    let r = self.blob.on_data(leased(self.blob, "block")).query("blockid", base64.encode(id.to_bytes()))
+    let _ = self.summed(r, data).bytes(data, "application/octet-stream").send()
+  }
+
+  private fn say(self, done: Int, total: Int?) {
+    match self.tell {
+      some(tell) -> tell(done, total)
+      none -> {}
+    }
+  }
+
+  private fn summed(self, r: Request, data: Bytes) -> Request {
+    self.checks ? r.header("content-md5", base64.encode(crypto.md5(data))) : r
+  }
+
+  private fn first_request(self) -> Request! {
+    self.dressed(self.blob.ask(kinds.Put, ""))
+  }
+
+  // Everything that goes with the blob.
+  private fn dressed(self, request: Request) -> Request! {
+    var r = answers.with_headers(self.blob.on_data(request), self.about.headers())
+    r = answers.with_headers(answers.with_headers(r, details.metadata(self.extra)?), self.kept)
+    if self.tag_values.len() > 0 {
+      r = r.header("x-ms-tags", details.tags_header(self.tag_values)?)
+    }
+    self.tier_text == "" ? r : r.header("x-ms-access-tier", self.tier_text)
+  }
+}
+
+fn of(blob: Blob) -> Upload {
+  Upload(blob)
+}
+
+private fn block_lost(name: String) -> Int! {
+  Unavailable("azure: {name}: the process of a block stopped")
+}
+
+private fn send_block(u: Upload, id: String, data: Bytes, results: Channel[Int!]) {
+  match u.block_of(id, data) {
+    ok -> results.send(data.len())
+    err(e) -> results.send(e)
+  }
+}
+
+// ================================================================ for the other kinds
+
+// A request for blocks: of the conditions, only the lease counts for them.
+fn leased(blob: Blob, comp: String) -> Request {
+  let r = blob.plain(kinds.Put, comp)
+  blob.when.lease == "" ? r : r.header("x-ms-lease-id", blob.when.lease)
+}
+
+// The header that says where Azure reads from. A signature in the address stays out of
+// every message.
+fn copy_source(r: Request, address: String) -> Request! {
+  let _ = addresses.server_of(address, "the address to copy from")
+  let query = addresses.after_server(address).split("?")
+  let ask = r.header("x-ms-copy-source", address)
+  query.len() > 1 ? ask.hide(query[1]) : ask
+}
+
+// "bytes=0-1048575" of the source.
+fn source_range(r: Request, first: Int, count: Int) -> Request! {
+  if first < 0 or count <= 0 {
+    return Invalid("azure: a part begins at byte 0 or later, and has at least one byte")
+  }
+  r.header("x-ms-source-range", "bytes={first}-{first + count - 1}")
+}

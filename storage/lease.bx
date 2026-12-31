@@ -1,0 +1,86 @@
+/*
+  lease: a lock on a blob or a container. While somebody has it, only calls with its id
+  can change or delete the thing.
+
+    let lease = blob.take_lease(30)
+    blob.with_lease(lease.id).upload().send(data)
+    lease.release()
+
+  The id is chosen here, so that a request that got no answer can be made again: it asks
+  for the same lease.
+*/
+
+import calls.request.{Request}
+import core.ids
+import storage.answers
+import storage.conditions.{Conditions}
+
+// Whether something is locked.
+enum LeaseState {
+  Available = "available"
+  Leased = "leased"
+  Expired = "expired"
+  Breaking = "breaking"
+  Broken = "broken"
+}
+
+type Lease {
+  id: String
+
+  // The call that asks about it, of the blob or the container.
+  private request: Request
+
+  // Keeps it for the same time again, counted from now.
+  fn renew(self) -> ! {
+    let _ = self.act("renew").send()
+  }
+
+  // Gives it back at once. If it's lost already, there's nothing to do.
+  fn release(self) -> ! {
+    let _ = self.act("release").send()
+  }
+
+  // The same lock under another id, for handing it to another program.
+  fn change(self) -> Lease! {
+    let id = ids.new_id()
+    let _ = self.act("change").header("x-ms-proposed-lease-id", id).send()
+    Lease(id, self.request)
+  }
+
+  private fn act(self, what: String) -> Request {
+    self.request.header("x-ms-lease-action", what).header("x-ms-lease-id", self.id)
+  }
+}
+
+// `seconds`: 15 to 60, or 0 for a lease without an end.
+fn take(request: Request, when: Conditions, seconds: Int) -> Lease! {
+  if seconds != 0 and (seconds < 15 or seconds > 60) {
+    return Invalid("azure: a lease lasts 15 to 60 seconds, or 0 for no end, not {seconds}")
+  }
+  let id = ids.new_id()
+  let r = (
+    when
+    .on(request)
+    .header("x-ms-lease-action", "acquire")
+    .header("x-ms-lease-duration", seconds == 0 ? "-1" : "{seconds}")
+    .header("x-ms-proposed-lease-id", id)
+    .send()
+  )
+  let given = answers.header(r, "x-ms-lease-id")
+  Lease(given == "" ? id : given, request)
+}
+
+// One that was taken before, by its id.
+fn known(request: Request, id: String) -> Lease {
+  Lease(id, request)
+}
+
+// Ends somebody's lease without its id: at once, or once `seconds` have passed. Gives how
+// many seconds are left.
+fn break_it(request: Request, when: Conditions, seconds: Int) -> Int! {
+  if seconds < 0 or seconds > 60 {
+    return Invalid("azure: a lease can go on for 0 to 60 seconds before it's broken, not {seconds}")
+  }
+  let r = when.on(request).header("x-ms-lease-action", "break").header("x-ms-lease-break-period", "{seconds}").send()
+  answers.number(answers.header(r, "x-ms-lease-time"))
+}

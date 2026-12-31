@@ -1,0 +1,115 @@
+/*
+  copying: copies that Azure makes itself: nothing goes through this program.
+
+    let copy = archive.copy_of(menu)?.start()
+    archive.wait_for_copy(600_000)
+
+  `now` waits for it in the same request, for up to 256 MB. `start` begins one of any
+  size, which goes on by itself.
+*/
+
+import blobs.blob.{Blob}
+import blobs.choices.{Hurry, Tier}
+import blobs.properties.{Copy}
+import blobs.upload
+import calls.request.{Request}
+import core.dates
+import core.kinds
+import http
+import storage.answers
+import storage.details
+import time
+
+type Copying {
+  private blob: Blob
+  private address: String
+  private extra: Map[String, String] = {}
+  private tag_values: Map[String, String] = {}
+  private headers: Map[String, String] = {}
+
+  // Metadata of its own, instead of the source's.
+  fn metadata(self, values: Map[String, String]) -> Copying {
+    var c = self
+    c.extra = values
+    c
+  }
+
+  fn tags(self, values: Map[String, String]) -> Copying {
+    var c = self
+    c.tag_values = values
+    c
+  }
+
+  fn tier(self, tier: Tier) -> Copying {
+    self.header("x-ms-access-tier", tier.text())
+  }
+
+  // How soon a source in the archive is brought back.
+  fn hurry(self, hurry: Hurry) -> Copying {
+    self.header("x-ms-rehydrate-priority", hurry.text())
+  }
+
+  // Only if the source is still this version.
+  fn if_source_match(self, etag: String) -> Copying {
+    self.header("x-ms-source-if-match", etag)
+  }
+
+  fn if_source_modified_since(self, moment: time.Time) -> Copying {
+    self.header("x-ms-source-if-modified-since", dates.header(moment))
+  }
+
+  fn if_source_unmodified_since(self, moment: time.Time) -> Copying {
+    self.header("x-ms-source-if-unmodified-since", dates.header(moment))
+  }
+
+  private fn header(self, name: String, value: String) -> Copying {
+    var c = self
+    c.headers[name] = value
+    c
+  }
+
+  // Begins it. `blob.wait_for_copy(ms)` waits for its end, `blob.copy_state()` asks.
+  fn start(self) -> Copy! {
+    begun(self.request()?.send()?)
+  }
+
+  // Copies up to 256 MB, and comes back when it's done.
+  fn now(self) -> Copy! {
+    begun(self.request()?.header("x-ms-requires-sync", "true").send()?)
+  }
+
+  private fn request(self) -> Request! {
+    var r = upload.copy_source(self.blob.ask(kinds.Put, ""), self.address)
+    r = answers.with_headers(answers.with_headers(r, details.metadata(self.extra)?), self.headers)
+    self.tag_values.len() == 0 ? r : r.header("x-ms-tags", details.tags_header(self.tag_values)?)
+  }
+}
+
+fn of(blob: Blob, address: String) -> Copying {
+  Copying(blob, address)
+}
+
+fn begun(r: http.Response) -> Copy {
+  let state = answers.header(r, "x-ms-copy-status")
+  Copy(answers.header(r, "x-ms-copy-id"), state == "" ? "success" : state)
+}
+
+fn wait(blob: Blob, within_ms: Int) -> Copy! {
+  let end = time.now_ms() + within_ms
+  var pause = 500
+  while true {
+    let c = blob.properties()?.copy
+    match c.state {
+      "pending" -> {}
+      "success" -> return c
+      "" -> return Invalid("azure: {blob.name} isn't a copy")
+      _ -> return Failed("azure: {blob.name}: the copy ended as {c.state}: {c.reason}", {"code": "COPY", "state": c.state, "copy": c.id})
+    }
+    let left = end - time.now_ms()
+    if left <= 0 {
+      return Unavailable("azure: {blob.name}: still copying after {within_ms} ms ({c.done} of {c.total} bytes)", {"copy": c.id})
+    }
+    time.sleep(pause < left ? pause : left)
+    pause = pause < 10_000 ? pause * 2 : pause
+  }
+}

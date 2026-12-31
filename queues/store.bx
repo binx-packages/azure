@@ -1,0 +1,117 @@
+/*
+  store: the queues of a storage account.
+*/
+
+import blobs.listing.{Turner}
+import blobs.store as blobs_store
+import calls.service.{Service}
+import core.kinds
+import queues.queue.{Queue}
+import storage.account_settings.{ServiceSettings, Statistics}
+import storage.details
+import storage.grants.{Grant}
+import storage.sas.{Target}
+import xml
+
+type Queues {
+  service: Service
+  account: String
+
+  fn queue(self, name: String) -> Queue! {
+    queue.check_name(name)
+    queue.of(self, name)
+  }
+
+  // The account's queues, a page at a time.
+  fn list(self) -> QueueList {
+    QueueList(Turner(self.service.request(kinds.Get, "/").query("comp", "list"), "EnumerationResults"))
+  }
+
+  // Which web pages may ask, and the logs. What's for blobs only isn't here.
+  fn settings(self) -> ServiceSettings! {
+    account_settings.get(self.service)
+  }
+
+  // Changes what's given; the rest stays.
+  fn set_settings(self, s: ServiceSettings) -> ! {
+    account_settings.set(self.service, s)
+  }
+
+  // How far behind the copy in another region is.
+  fn statistics(self) -> Statistics! {
+    account_settings.statistics(account_settings.secondary(self.service, self.account))
+  }
+
+  // ================================================================ for this package
+
+  fn sign(self, name: String, grant: Grant) -> String! {
+    let settings = self.service.session.settings
+    let target = Target("/queue/{self.account}/{name}")
+    match self.service.how {
+      ByKey(k) -> sas.with_key(k, target, grant, grants.FOR_QUEUES, settings)?
+      ByToken(_) -> {
+        sas.check_version(settings.storage_version)
+        sas.with_delegation(blobs_store.delegation_key(self.service, self.account, grant)?, target, grant, grants.FOR_QUEUES, settings)?
+      }
+      BySignature(_) -> Invalid("azure: what a signed address opens can't be signed again")
+      ByNobody -> Invalid("azure: an address is signed with a key or a token, and this session has neither")
+    }
+  }
+}
+
+type FoundQueue {
+  name: String
+  metadata: Map[String, String]
+}
+
+type QueueList {
+  private turner: Turner
+
+  fn prefix(self, text: String) -> QueueList {
+    self.with("prefix", text)
+  }
+
+  fn with_metadata(self) -> QueueList {
+    self.with("include", "metadata")
+  }
+
+  // How many in each page, up to 5 000.
+  fn page_size(self, n: Int) -> QueueList {
+    self.with("maxresults", "{n < 1 ? 1 : (n > 5_000 ? 5_000 : n)}")
+  }
+
+  private fn with(self, name: String, value: String) -> QueueList {
+    var q = self
+    q.turner.request = self.turner.request.query(name, value)
+    q
+  }
+
+  // Goes on from a mark that `mark()` gave.
+  fn starting_at(self, mark: String) -> QueueList {
+    var q = self
+    q.turner.mark = mark
+    q
+  }
+
+  // The most pages to ask for (100 000): then it's a failure.
+  fn at_most(self, pages: Int) -> QueueList {
+    var q = self
+    q.turner.most = pages
+    q
+  }
+
+  fn mark(self) -> String {
+    self.turner.mark
+  }
+
+  // The next page, `none` after the last.
+  var fn next(self) -> List[FoundQueue]?! {
+    let root = match self.turner.next()? {
+      some(r) -> r
+      none -> return none
+    }
+    (root.child("Queues") ?? xml.element("Queues")).children_named("Queue").map(
+      fn(e) => FoundQueue(e.value("Name") ?? "", details.metadata_in(e.child("Metadata")))
+    )
+  }
+}

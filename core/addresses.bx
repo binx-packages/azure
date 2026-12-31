@@ -39,12 +39,18 @@ fn server_of(address: String, what: String) -> String! {
 
 // Whether an address is on this computer, where nobody is on the way.
 fn is_here(address: String) -> Bool {
+  let name = host_of(address)
+  name == "localhost" or name == "127.0.0.1" or name == "[::1]"
+}
+
+// The server's name, without its port. "" for an address with a user in it: programs
+// don't agree on which server that is.
+fn host_of(address: String) -> String {
   let server = authority(address)
   if server.contains("@") {
-    return false
+    return ""
   }
-  let name = if server.starts_with("[") { server.slice(0, (server.find("]") ?? 0) + 1) } else { server.split(":")[0] }
-  name == "localhost" or name == "127.0.0.1" or name == "[::1]"
+  server.starts_with("[") ? server.slice(0, (server.find("]") ?? 0) + 1) : server.split(":")[0]
 }
 
 // What is between // and the next /.
@@ -57,7 +63,8 @@ private fn authority(address: String) -> String {
 // `https://shop.vault.azure.net` of a whole address: what decides who gets it.
 fn origin_of(address: String) -> String {
   let from = address.find("://") ?? 0
-  "{address.slice(0, from)}://{authority(address)}".lower()
+  let whole = "{address.slice(0, from)}://{authority(address)}".lower()
+  whole.starts_with("https://") and whole.ends_with(":443") ? whole.slice(0, whole.len() - 4) : whole
 }
 
 // What comes after the server: "/subscriptions?api-version=1", "" for nothing.

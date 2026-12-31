@@ -1,0 +1,222 @@
+/*
+  account_settings: what an account does by itself with its blobs or its queues: which
+  web sites may ask from a browser, how long deleted blobs are kept, its web site, its
+  logs.
+*/
+
+import calls.service.{Service}
+import core.addresses
+import core.dates
+import core.kinds
+import storage.answers
+import time
+import xml
+
+// Which web pages may ask from a browser.
+type Cors {
+  // "https://montreal-shop.example.qc.ca", or "*" for all.
+  origins: List[String]
+
+  // "GET", "PUT".
+  methods: List[String]
+  allowed_headers: List[String] = []
+  exposed_headers: List[String] = []
+
+  // How long a browser remembers the answer.
+  max_age_seconds: Int = 0
+}
+
+// Days that something is kept, 0 when it isn't.
+type Logging {
+  reads: Bool = false
+  writes: Bool = false
+  deletes: Bool = false
+  days: Int = 0
+}
+
+type WebSite {
+  on: Bool = true
+
+  // "index.html" of each folder, and the page for what isn't there.
+  index: String = ""
+  not_found: String = ""
+}
+
+/*
+  Only what is given is changed: `none` leaves something as it is.
+*/
+type ServiceSettings {
+  cors: List[Cors]? = none
+
+  // Days that deleted blobs are kept, 0 for none. Only for blobs, as `website`.
+  keep_deleted_days: Int? = none
+  website: WebSite? = none
+  logging: Logging? = none
+
+  // Figures by the hour and by the minute, and the days they're kept.
+  hour_metrics_days: Int? = none
+  minute_metrics_days: Int? = none
+}
+
+type Statistics {
+  // "live", "bootstrap" or "unavailable".
+  state: String
+
+  // Everything written before this is in the copy.
+  synced_until: time.Time?
+}
+
+fn get(s: Service) -> ServiceSettings! {
+  let r = s.request(kinds.Get, "/").query("restype", "service").query("comp", "properties").send()
+  let root = answers.read(s.name, r, "StorageServiceProperties")
+  let words = fn(e: xml.Element, name: String) => (e.value(name) ?? "").split(",").filter(fn(w) => w != "")
+
+  let cors = (root.child("Cors") ?? xml.element("Cors")).children_named("CorsRule").map(
+    fn(e) => Cors(
+      words(e, "AllowedOrigins"),
+      words(e, "AllowedMethods"),
+      words(e, "AllowedHeaders"),
+      words(e, "ExposedHeaders"),
+      answers.number(e.value("MaxAgeInSeconds") ?? "")
+    )
+  )
+  let on = fn(path: String) => answers.is_true(root.value(path) ?? "")
+  let web: WebSite? = match root.child("StaticWebsite") {
+    some(e) -> WebSite(
+      answers.is_true(e.value("Enabled") ?? ""),
+      e.value("IndexDocument") ?? "",
+      e.value("ErrorDocument404Path") ?? ""
+    )
+    none -> none
+  }
+  ServiceSettings(
+    cors,
+    days(root.child("DeleteRetentionPolicy")),
+    web,
+    Logging(on("Logging/Read"), on("Logging/Write"), on("Logging/Delete"), days(root.find("Logging/RetentionPolicy")) ?? 0),
+    metrics(root.child("HourMetrics")),
+    metrics(root.child("MinuteMetrics"))
+  )
+}
+
+private fn days(policy: xml.Element?) -> Int? {
+  match policy {
+    some(e) -> answers.is_true(e.value("Enabled") ?? "") ? answers.number(e.value("Days") ?? "") : 0
+    none -> none
+  }
+}
+
+private fn metrics(e: xml.Element?) -> Int? {
+  match e {
+    some(e) -> days(e.child("RetentionPolicy"))
+    none -> none
+  }
+}
+
+fn set(s: Service, wanted: ServiceSettings) -> ! {
+  var w = xml.writer()
+  w.declaration()
+  w.start("StorageServiceProperties", [])
+  match wanted.logging {
+    some(l) -> {
+      w.start("Logging", [])
+      w.element("Version", "1.0")
+      w.element("Delete", "{l.deletes}")
+      w.element("Read", "{l.reads}")
+      w.element("Write", "{l.writes}")
+      w = retention(w, "RetentionPolicy", l.days)
+      w.end()
+    }
+    none -> {}
+  }
+  w = with_metrics(w, "HourMetrics", wanted.hour_metrics_days)
+  w = with_metrics(w, "MinuteMetrics", wanted.minute_metrics_days)
+  match wanted.cors {
+    some(rules) -> {
+      w.start("Cors", [])
+      for c in rules {
+        w.start("CorsRule", [])
+        w.element("AllowedOrigins", c.origins.join(","))
+        w.element("AllowedMethods", c.methods.join(","))
+        w.element("AllowedHeaders", c.allowed_headers.join(","))
+        w.element("ExposedHeaders", c.exposed_headers.join(","))
+        w.element("MaxAgeInSeconds", "{c.max_age_seconds}")
+        w.end()
+      }
+      w.end()
+    }
+    none -> {}
+  }
+  match wanted.keep_deleted_days {
+    some(n) -> w = retention(w, "DeleteRetentionPolicy", n)
+    none -> {}
+  }
+  match wanted.website {
+    some(web) -> {
+      w.start("StaticWebsite", [])
+      w.element("Enabled", "{web.on}")
+      if web.index != "" {
+        w.element("IndexDocument", web.index)
+      }
+      if web.not_found != "" {
+        w.element("ErrorDocument404Path", web.not_found)
+      }
+      w.end()
+    }
+    none -> {}
+  }
+  w.end()
+  let r = s.request(kinds.Put, "/").query("restype", "service").query("comp", "properties")
+  let _ = answers.with_xml(r, w.done()?).send()
+}
+
+private fn retention(writer: xml.Writer, name: String, days: Int) -> xml.Writer {
+  var w = writer
+  w.start(name, [])
+  w.element("Enabled", "{days > 0}")
+  if days > 0 {
+    w.element("Days", "{days}")
+  }
+  w.end()
+  w
+}
+
+private fn with_metrics(writer: xml.Writer, name: String, days: Int?) -> xml.Writer {
+  var w = writer
+  match days {
+    some(n) -> {
+      w.start(name, [])
+      w.element("Version", "1.0")
+      w.element("Enabled", "{n > 0}")
+      if n > 0 {
+        w.element("IncludeAPIs", "true")
+      }
+      w = retention(w, "RetentionPolicy", n)
+      w.end()
+    }
+    none -> {}
+  }
+  w
+}
+
+// ================================================================ the copy elsewhere
+
+// "montrealshop.blob..." becomes "montrealshop-secondary.blob...", or the path does, as
+// emulators have it.
+fn secondary(s: Service, account: String) -> Service {
+  var out = s
+  let host = addresses.host_of(s.address)
+  if host.starts_with("{account}.") {
+    out.address = s.address.replace("://{account}.", "://{account}-secondary.")
+    out.name = "{account}-secondary{host.slice(account.len(), host.len())}"
+  } else if s.address.ends_with("/{account}") {
+    out.address = "{s.address}-secondary"
+  }
+  out
+}
+
+fn statistics(s: Service) -> Statistics! {
+  let r = s.request(kinds.Get, "/").query("restype", "service").query("comp", "stats").send()
+  let root = answers.read(s.name, r, "StorageServiceStats")
+  Statistics(root.value("GeoReplication/Status") ?? "", dates.read(root.value("GeoReplication/LastSyncTime") ?? ""))
+}

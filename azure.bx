@@ -1,0 +1,293 @@
+/*
+  azure: what every program that uses Microsoft's cloud needs. It finds the credentials
+  where Microsoft's own libraries do, keeps their tokens fresh, and calls its services:
+  blobs, queues, the secrets of Key Vault, and any other.
+
+    import azure
+
+    fn main() -> ! {
+      let session = azure.session()
+      let menus = session.storage("montrealshop")?.blobs().container("menus")
+
+      menus.blob("carte.pdf")?.upload().content_type("application/pdf").send_file("carte.pdf")
+      print(menus.blob("bonjour.txt")?.text())
+
+      let password = session.vault("montreal-shop")?.get("database")?.value.reveal()
+    }
+
+  The rest is in folders: core/ (clouds, settings, failures, addresses), credentials/ and
+  tokens/ (signing in, and keeping what comes of it), calls/ (requests, lists, long
+  work), storage/ (keys, signed addresses, leases), blobs/, queues/ and vault/.
+*/
+
+import core.files
+import credentials.{chain, entra, federated, managed, simple, tools}
+import storage.connection
+import storage.key
+import url
+
+export blobs.append.{AppendPart, Appended}
+export blobs.batch.{Outcome}
+export blobs.blob.{Blob}
+export blobs.blocks.{Block, Blocks}
+export blobs.container.{Container, ContainerProperties}
+export blobs.copying.{Copying}
+export blobs.download.{Download}
+export blobs.choices.{BlobKind, Extra, Hurry, PublicAccess, Tier}
+export blobs.listing.{Containers, Found, FoundByTags, FoundContainer, Listing, Page, Tagged}
+export blobs.pages.{PagePart, Range}
+export blobs.properties.{Copy, Properties}
+export blobs.store.{AccountInfo, Blobs}
+export blobs.upload.{Upload}
+export calls.operations.{Operation, Progress}
+export calls.pages.{Pages}
+export calls.request.{Request, is_unchanged}
+export calls.service.{Service}
+export calls.session.{Session}
+export core.addresses.{path}
+export core.clouds.{Api, Cloud, Endpoints}
+export core.codes.{Code, code}
+export core.kinds.{Identity, Kind, Method}
+export core.problems.{needs_login}
+export core.settings.{Settings}
+export credentials.app.{App}
+export credentials.person.{DeviceCode}
+export queues.queue.{Message, Queue, QueueProperties, Sending}
+export queues.store.{FoundQueue, QueueList, Queues}
+export storage.account.{Kept, Level, Storage}
+export storage.account_settings.{Cors, Logging, ServiceSettings, Statistics, WebSite}
+export storage.answers.{Changed}
+export storage.details.{Content}
+export storage.grants.{Grant, Right, grant, grant_by_policy}
+export storage.lease.{Lease, LeaseState}
+export storage.policies.{Policy}
+export tokens.source.{Source, Want}
+export tokens.token.{Token}
+export vault.secret.{About, DeletedSecret, Secret, SecretText}
+export vault.vault.{DeletedPages, SecretPages, Vault}
+
+// ================================================================ sessions
+
+/*
+  A session with the credentials that this computer or server has, found where
+  Microsoft's own libraries look: variables, Kubernetes, the machine's identity, and what
+  a developer signed in with (credentials/chain.bx). Unauthorized when there are none.
+*/
+fn session() -> session.Session! {
+  session_with(settings.Settings())
+}
+
+fn session_with(s: settings.Settings) -> session.Session! {
+  session.from_chain(chain.find(s)?, s)
+}
+
+// As this application: see `app_with_secret` and the others below.
+fn session_as(app: app.App, s: settings.Settings) -> session.Session! {
+  if app.is_public() {
+    return Invalid("azure: an application on its own needs a secret or a certificate: `session_on_device` signs a person in")
+  }
+  session.from_source(entra.Application(app), kinds.Application, s)
+}
+
+// As the machine of Azure's that this runs on, and only that.
+fn session_on_azure(identity: kinds.Identity, s: settings.Settings) -> session.Session {
+  session.from_source(managed.Machine(identity), kinds.ManagedIdentity, s)
+}
+
+// As whoever signed in with a tool on this computer: `azure.AzureCli`,
+// `azure.AzureDeveloperCli` or `azure.AzurePowerShell`.
+fn session_with_tool(tool: kinds.Kind, s: settings.Settings) -> session.Session! {
+  if not tool.is_tool() {
+    return Invalid("azure: the tools are AzureCli, AzureDeveloperCli and AzurePowerShell")
+  }
+  session.from_source(tools.Tool(tool, s.tenant), tool, s)
+}
+
+/*
+  In the name of a person who called this service of yours with a token: the next service
+  sees that person, not yours. One session for each person.
+*/
+fn session_for_user(app: app.App, token: String, s: settings.Settings) -> session.Session! {
+  session.from_source(person.on_behalf(app, token)?, kinds.Person, s)
+}
+
+/*
+  Signs a person in who has a browser somewhere else. `show` gets the code and where to
+  write it; this waits until it's done.
+
+    let app = azure.app_for_people("organizations", client)
+    let session = azure.session_on_device(app, fn(code) { print(code.message) }, azure.Settings())
+*/
+fn session_on_device(app: app.App, show: fn(person.DeviceCode), s: settings.Settings) -> session.Session! {
+  session.from_source(person.on_device(app, show, s)?, kinds.Person, s)
+}
+
+// With a refresh token that `Settings(on_refresh_token: ...)` gave another time.
+fn session_with_refresh_token(app: app.App, token: String, s: settings.Settings) -> session.Session! {
+  session.from_source(person.with_refresh_token(app, token)?, kinds.Person, s)
+}
+
+// With a token that you already have. When it ends, so does the session. It goes to every
+// service that's called, whatever it's for.
+fn session_with_token(text: String, s: settings.Settings) -> session.Session! {
+  token.check(text, "the program")
+  session.from_source(simple.Given(token.Token(text)), kinds.GivenToken, s)
+}
+
+// With tokens from a function of yours, which gets what the token is for. It's called
+// when a new one is needed, never twice at once for the same.
+fn session_from_function(make: fn(String) -> token.Token!, s: settings.Settings) -> session.Session {
+  session.from_source(simple.FromFunction(make), kinds.OwnSource, s)
+}
+
+// With credentials of your own kind (tokens/source.bx).
+fn session_from_source(own: source.Source, s: settings.Settings) -> session.Session {
+  session.from_source(own, kinds.OwnSource, s)
+}
+
+// Without credentials, for what everybody may read.
+fn session_without_credentials(s: settings.Settings) -> session.Session {
+  session.without_tokens(kinds.Anonymous, s)
+}
+
+// ================================================================ applications
+
+// An application of Entra ID with one of its secrets. The tenant is an id, or a domain
+// like "montreal-shop.onmicrosoft.com".
+fn app_with_secret(tenant: String, client: String, secret: String) -> app.App! {
+  app.with_secret(tenant, client, secret)
+}
+
+// With a certificate: safer than a secret, since its key never travels. `pem` has the
+// certificate and its private key.
+fn app_with_certificate(tenant: String, client: String, pem: String) -> app.App! {
+  app.with_certificate(tenant, client, pem)
+}
+
+// The same with both in a file.
+fn app_with_certificate_file(tenant: String, client: String, file: String) -> app.App! {
+  app.with_certificate(tenant, client, files.read_limited(file, "the certificate's file", 1_048_576)?)
+}
+
+// With a proof that somebody else signs, and that Entra was told to trust: `make` gives a
+// new one each time.
+fn app_with_proof(tenant: String, client: String, make: fn() -> String!) -> app.App! {
+  app.with_function(tenant, client, make)
+}
+
+// With the file that Kubernetes writes such a proof in.
+fn app_on_kubernetes(tenant: String, client: String, file: String) -> app.App! {
+  federated.from_file(tenant, client, file, 1_048_576)
+}
+
+// In a job of Azure Pipelines, by the id of its service connection.
+fn app_in_pipelines(tenant: String, client: String, connection: String, s: settings.Settings) -> app.App! {
+  federated.in_pipelines(tenant, client, connection, s)
+}
+
+// In a job of GitHub Actions with `permissions: id-token: write`.
+fn app_on_github(tenant: String, client: String, s: settings.Settings) -> app.App! {
+  federated.on_github(tenant, client, s)
+}
+
+// An application that has no secret, since it's on people's own computers.
+fn app_for_people(tenant: String, client: String) -> app.App! {
+  app.public_app(tenant, client)
+}
+
+// ================================================================ storage without a sign-in
+
+/*
+  A storage account by its connection string:
+
+    let storage = azure.connect(env.get("AZURE_STORAGE_CONNECTION_STRING") ?? "", azure.Settings())
+
+  `UseDevelopmentStorage=true` is Azurite on this computer.
+*/
+fn connect(text: String, s: settings.Settings) -> account.Storage! {
+  let c = connection.read(text)
+  account.by_connection(session.without_tokens(account.kind_of(c), s), c)
+}
+
+// By its name and one of its two keys.
+fn storage_with_key(account_name: String, key_text: String, s: settings.Settings) -> account.Storage! {
+  account.by_key(session.without_tokens(kinds.AccountKey, s), key.storage_key(account_name, key_text)?)
+}
+
+/*
+  A blob by its whole address, with the signature that's in it, if there's one:
+
+    azure.blob_at(address, azure.Settings())?.save("carte.pdf")
+
+  An address without a signature is one that everybody may read.
+*/
+fn blob_at(address: String, s: settings.Settings) -> blob.Blob! {
+  let place = signed(address, s)
+  let cut = place.path.find("/") ?? -1
+  if cut <= 0 {
+    return Invalid("azure: a blob's address has its container and its name")
+  }
+  let made = place.storage.blobs().container(place.path.slice(0, cut))?.blob(place.path.slice(cut + 1, place.path.len()))?
+  let pairs = url.pairs_in(place.query)
+  var out = made
+  for p in pairs {
+    match p.name {
+      "snapshot" -> out = out.at_snapshot(p.value)
+      "versionid" -> out = out.at_version(p.value)
+      _ -> {}
+    }
+  }
+  out
+}
+
+// A container by its whole address, with its signature.
+fn container_at(address: String, s: settings.Settings) -> container.Container! {
+  let place = signed(address, s)
+  place.storage.blobs().container(place.path)
+}
+
+// A queue by its whole address, with its signature.
+fn queue_at(address: String, s: settings.Settings) -> queue.Queue! {
+  let place = signed(address, s)
+  place.storage.queues().queue(place.path)
+}
+
+private type Place {
+  storage: account.Storage
+
+  // Decoded, without its first /: "menus/carte.pdf".
+  path: String
+  query: String
+}
+
+private fn signed(address: String, s: settings.Settings) -> Place! {
+  let _ = addresses.server_of(address, "the address")
+  let parts = addresses.after_server(address).split("?")
+  let query = parts.len() > 1 ? parts[1] : ""
+
+  // Emulators have the account's name in the path: http://127.0.0.1:10000/account/...
+  let host = addresses.host_of(address)
+  var rest = parts[0].starts_with("/") ? parts[0].slice(1, parts[0].len()) : parts[0]
+  var base = addresses.origin_of(address)
+  var name = host.split(".")[0]
+  if addresses.is_here(address) {
+    let cut = rest.find("/") ?? rest.len()
+    name = rest.slice(0, cut)
+    base = "{base}/{name}"
+    rest = rest.slice(cut < rest.len() ? cut + 1 : cut, rest.len())
+  }
+
+  // The signature's own parameters. Which snapshot it is, the blob says itself.
+  let mine = query.split("&").filter(fn(p) => p != "" and not p.starts_with("snapshot=") and not p.starts_with("versionid="))
+  let has = mine.filter(fn(p) => p.starts_with("sig=")).len() > 0
+  let c = connection.Connection(name, "", has ? mine.join("&") : "", places: {"blob": base, "queue": base})
+  let made = account.by_connection(session.without_tokens(has ? kinds.SignedAddress : kinds.Anonymous, s), c)
+  Place(made, url.decode(rest), query)
+}
+
+// ================================================================ vaults
+
+// A vault by its whole address, "https://montreal-shop.vault.azure.net".
+fn vault_at(s: session.Session, address: String) -> vault.Vault! {
+  vault.at(s, address)
+}

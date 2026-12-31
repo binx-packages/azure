@@ -1,0 +1,264 @@
+/*
+  download: a blob of any size, without having it in memory.
+
+    blob.download().save("carte.pdf")
+    blob.download().range(0, 1000).bytes()
+
+  It comes in pieces of 4 MB, several at once, and each is given in its turn. Azure sends
+  the MD5 of each piece, and one that arrived differently is asked for again. All of them
+  are of the same version: when somebody changes the blob meanwhile, it's a Conflict, not
+  a mixture. A snapshot of a blob that changes all the time can always be read.
+*/
+
+import base64
+import blobs.blob.{Blob}
+import blobs.properties.{Properties}
+import calls.request
+import calls.session
+import core.kinds
+import crypto
+import fs
+import http
+import process
+import storage.answers
+
+// Azure gives an MD5 for a piece of at most this size.
+let MOST_CHECKED = 4_194_304
+
+type Download {
+  private blob: Blob
+  private from: Int = 0
+
+  // How many bytes, -1 for all.
+  private count: Int = -1
+  private piece: Int = 4_194_304
+  private parallel: Int = 4
+  private tell: (fn(Int, Int))? = none
+
+  // Only a part: `count` bytes from this one on (0 is the first), or -1 for the rest.
+  fn range(self, first: Int, count: Int) -> Download {
+    var d = self
+    d.from = first > 0 ? first : 0
+    d.count = count
+    d
+  }
+
+  // The size of a piece (4 MB): that much is in memory, for each of those that come at
+  // once. Larger ones have no checksum.
+  fn piece_size(self, bytes: Int) -> Download {
+    var d = self
+    d.piece = bytes > 0 ? bytes : 1
+    d
+  }
+
+  // How many pieces come at once (4).
+  fn at_once(self, n: Int) -> Download {
+    var d = self
+    d.parallel = n < 1 ? 1 : (n > 256 ? 256 : n)
+    d
+  }
+
+  // Calls `tell` with the bytes that were given until now, and all of them.
+  fn progress(self, tell: fn(Int, Int)) -> Download {
+    var d = self
+    d.tell = tell
+    d
+  }
+
+  // ================================================================ getting it
+
+  /*
+    Writes it to a file. `path` has it only once it's complete; until then it's in a file
+    beside it, whose name ends in .part.
+  */
+  fn save(self, path: String) -> Properties! {
+    let part = "{path}.part"
+    let f = fs.create(part)
+    let got: Properties! = self.each_part(fn(data) => f.write_block(data))
+    let closed: ! = f.close()
+    match got {
+      ok(p) -> {
+        closed?
+        fs.rename(part, path)
+        p
+      }
+      err(e) -> {
+        fs.remove(part) catch _ {}
+        return e
+      }
+    }
+  }
+
+  // All of it, in memory. Invalid when it's more than the settings' `max_answer`.
+  fn bytes(self) -> Bytes! {
+    let most = self.blob.container.service.session.settings.max_answer
+    let first = self.head()
+    if first.end - self.from > most {
+      return Invalid("azure: {self.blob.name} has {first.end - self.from} bytes, more than the {most} that are kept in memory: save it, or take it with each_part", {"size": "{first.end - self.from}"})
+    }
+    let out: Channel[Bytes] = channel()
+    let _ = self.rest(first, fn(data: Bytes) -> ! {
+      out.send(data)
+    })
+    out.close()
+    var all: List[Byte] = []
+    for data in out {
+      if data.len() == first.end - self.from {
+        return data
+      }
+      all.append(data.to_list())
+    }
+    all.to_bytes()
+  }
+
+  // Calls `give` with each piece, in order. When `give` fails, the download stops with
+  // that failure.
+  fn each_part(self, give: fn(Bytes) -> !) -> Properties! {
+    self.rest(self.head()?, give)
+  }
+
+  // ---------------------------------------------------------------- steps
+
+  // The first piece, which says how large the blob is, and which version.
+  private fn head(self) -> Head! {
+    let size = self.count >= 0 and self.count < self.piece ? self.count : self.piece
+    if size == 0 {
+      let p = self.blob.properties()
+      return Head("".to_bytes(), p, self.from)
+    }
+    let r = self.ask(self.blob, self.from, size) catch e {
+      // An empty blob has no first byte: 416 is its answer.
+      if (e.fields["status"] ?? "") == "416" and self.from == 0 {
+        return Head("".to_bytes(), self.blob.properties()?, 0)
+      }
+      return e
+    }
+    let about = properties.of(r)
+    let data = r.body.to_bytes()
+    if r.code != 206 or start_of(r) != self.from {
+      return Failed("azure: {self.blob.name}: this isn't the part that was asked for")
+    }
+    let end = self.count >= 0 and self.from + self.count < about.size ? self.from + self.count : about.size
+    if data.len() != (size < end - self.from ? size : end - self.from) {
+      return Failed("azure: {self.blob.name}: this isn't the part that was asked for")
+    }
+    Head(data, about, end)
+  }
+
+  private fn rest(self, head: Head, give: fn(Bytes) -> !) -> Properties! {
+    let all = head.end - self.from
+    if head.data.len() > 0 or all == 0 {
+      give(head.data)
+    }
+    self.say(head.data.len(), all)
+
+    // The same version as the first piece.
+    var blob = self.blob
+    if head.about.etag != "" {
+      blob = blob.if_match(head.about.etag)
+      blob.when.if_none_match = ""
+      blob.when.modified_since = none
+      blob.when.unmodified_since = none
+    }
+
+    // As many as may be asked for at once, each with a channel of its own: they're given
+    // in the order of the blob.
+    var coming: List[Coming] = []
+    var asked = self.from + head.data.len()
+    var given = asked
+    while given < head.end {
+      while asked < head.end and coming.len() < self.parallel {
+        let count = self.piece < head.end - asked ? self.piece : head.end - asked
+        let got: Channel[Bytes!] = channel(1)
+        let p = spawn get_piece(self, blob, asked, count, got)
+        coming.push(Coming(p, got, count))
+        asked += count
+      }
+      let next = coming[0]
+      coming.remove_at(0)
+      let lost: Bytes! = Unavailable("azure: {self.blob.name}: the process of a piece stopped")
+      let data: Bytes! = next.got.receive() ?? lost
+      let done: ! = passed_on(data, give)
+      done catch e {
+        for c in coming {
+          c.process.stop()
+        }
+        return e
+      }
+      given += next.count
+      self.say(given - self.from, all)
+    }
+    head.about
+  }
+
+  // One piece, checked. Not private: a process of its own calls it.
+  fn piece_of(self, blob: Blob, first: Int, count: Int) -> Bytes! {
+    let r = self.ask(blob, first, count)
+    let data = r.body.to_bytes()
+    if r.code != 206 or start_of(r) != first or data.len() != count {
+      return Failed("azure: {self.blob.name}: this isn't the part that was asked for")
+    }
+    data
+  }
+
+  // A request for a piece. One that arrived differently than it left is asked for again.
+  private fn ask(self, blob: Blob, first: Int, count: Int) -> http.Response! {
+    var r = blob.on_data(blob.ask(kinds.Get, "")).header("x-ms-range", "bytes={first}-{first + count - 1}")
+    if count <= MOST_CHECKED {
+      r = r.header("x-ms-range-get-content-md5", "true")
+    }
+    let ready = request.limited(r, count)
+    let policy = session.policy_of(blob.container.service.session)
+    policy.run(fn() => checked(ready, self.blob.name))
+  }
+
+  private fn say(self, done: Int, all: Int) {
+    match self.tell {
+      some(tell) -> tell(done, all)
+      none -> {}
+    }
+  }
+}
+
+fn of(blob: Blob) -> Download {
+  Download(blob)
+}
+
+private type Head {
+  data: Bytes
+  about: Properties
+
+  // The first byte that isn't wanted.
+  end: Int
+}
+
+private type Coming {
+  process: Process
+  got: Channel[Bytes!]
+  count: Int
+}
+
+private fn get_piece(d: Download, blob: Blob, first: Int, count: Int, got: Channel[Bytes!]) {
+  got.send(d.piece_of(blob, first, count))
+}
+
+private fn passed_on(data: Bytes!, give: fn(Bytes) -> !) -> ! {
+  give(data?)
+}
+
+private fn checked(ask: request.Request, name: String) -> http.Response! {
+  let r = ask.attempt()
+
+  // Of a part, `content-md5` is that part's own.
+  let sum = answers.header(r, "content-md5")
+  if r.code == 206 and sum != "" and base64.encode(crypto.md5(r.body.to_bytes())) != sum {
+    return Unavailable("azure: {name}: what arrived isn't what was sent (its checksum is another)", {"code": "CHECKSUM"})
+  }
+  r
+}
+
+// "bytes 0-1048575/52428800". What isn't like that begins at -1.
+private fn start_of(r: http.Response) -> Int {
+  let range = answers.header(r, "content-range")
+  range.starts_with("bytes ") ? range.slice(6, range.find("-") ?? 6).to_int() ?? -1 : -1
+}

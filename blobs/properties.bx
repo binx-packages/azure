@@ -1,0 +1,161 @@
+/*
+  properties: what's known about a blob without reading it, from the headers of an answer
+  or from a list.
+*/
+
+import blobs.choices.{BlobKind, Tier}
+import core.dates
+import http
+import storage.answers
+import storage.details.{Content}
+import storage.lease.{LeaseState}
+import time
+import xml
+
+// A copy that Azure makes meanwhile.
+type Copy {
+  id: String = ""
+
+  // "pending", "success", "aborted" or "failed".
+  state: String = ""
+
+  // Bytes copied, and all of them.
+  done: Int = 0
+  total: Int = 0
+
+  // Why it failed.
+  reason: String = ""
+  source: String = ""
+}
+
+type Properties {
+  size: Int = 0
+  etag: String = ""
+  modified: time.Time? = none
+  created: time.Time? = none
+  kind: BlobKind = choices.BlockBlob
+  content: Content = Content()
+
+  // `none` for a tier that this version doesn't know: `tier_text` has it.
+  tier: Tier? = none
+  tier_text: String = ""
+
+  // "rehydrate-pending-to-hot" while it comes back from the archive.
+  archive_state: String = ""
+  lease: LeaseState = lease.Available
+  copy: Copy = Copy()
+
+  // Kept until then, and whether that can be made shorter ("unlocked", "locked").
+  keep_until: time.Time? = none
+  keep_mode: String = ""
+  legal_hold: Bool = false
+
+  // How many tags it has: `blob.tags()` reads them.
+  tag_count: Int = 0
+
+  // The version of the blob, and whether it's the one that is current.
+  version: String = ""
+  is_current: Bool = false
+  encryption_scope: String = ""
+
+  // The SHA-256 of the key that you gave, in base64.
+  key_print: String = ""
+  last_read: time.Time? = none
+  expires: time.Time? = none
+
+  // Append blobs: how many blocks, and whether it's closed. Page blobs: their number.
+  blocks: Int = 0
+  sealed: Bool = false
+  sequence: Int = 0
+  metadata: Map[String, String] = {}
+}
+
+private fn state(text: String) -> LeaseState {
+  LeaseState.from(text) catch _ { lease.Available }
+}
+
+private fn tier(text: String) -> Tier? {
+  let t: Tier? = Tier.from(text) catch _ { none }
+  t
+}
+
+private fn copy(id: String, state: String, progress: String, reason: String, source: String) -> Copy {
+  let parts = progress.split("/")
+  let total = parts.len() > 1 ? parts[1] : ""
+
+  // The address can have a signature: only what's before the ? is kept.
+  Copy(id, state, answers.number(parts[0]), answers.number(total), reason, source.split("?")[0])
+}
+
+fn of(r: http.Response) -> Properties {
+  let h = fn(name: String) => answers.header(r, name)
+
+  // "bytes 0-1048575/52428800" for a part.
+  let range = h("content-range")
+  let size = range.contains("/") ? range.split("/")[1] : h("content-length")
+  Properties(
+    answers.number(size),
+    h("etag"),
+    answers.date(r, "last-modified"),
+    answers.date(r, "x-ms-creation-time"),
+    BlobKind.from(h("x-ms-blob-type")) catch _ { choices.BlockBlob },
+    Content(r.content_type, h("content-encoding"), h("content-language"), h("content-disposition"), h("cache-control"), whole_md5(r)),
+    tier(h("x-ms-access-tier")),
+    h("x-ms-access-tier"),
+    archive_state: h("x-ms-archive-status"),
+    lease: state(h("x-ms-lease-state")),
+    copy: copy(h("x-ms-copy-id"), h("x-ms-copy-status"), h("x-ms-copy-progress"), h("x-ms-copy-status-description"), h("x-ms-copy-source")),
+    keep_until: answers.date(r, "x-ms-immutability-policy-until-date"),
+    keep_mode: h("x-ms-immutability-policy-mode"),
+    legal_hold: answers.is_true(h("x-ms-legal-hold")),
+    tag_count: answers.number(h("x-ms-tag-count")),
+    version: h("x-ms-version-id"),
+    is_current: answers.is_true(h("x-ms-is-current-version")),
+    encryption_scope: h("x-ms-encryption-scope"),
+    key_print: h("x-ms-encryption-key-sha256"),
+    last_read: answers.date(r, "x-ms-last-access-time"),
+    expires: answers.date(r, "x-ms-expiry-time"),
+    blocks: answers.number(h("x-ms-blob-committed-block-count")),
+    sealed: answers.is_true(h("x-ms-blob-sealed")),
+    sequence: answers.number(h("x-ms-blob-sequence-number")),
+    metadata: details.metadata_of(r)
+  )
+}
+
+// The MD5 of the whole blob: of a part, it's in a header of its own.
+private fn whole_md5(r: http.Response) -> String {
+  let kept = answers.header(r, "x-ms-blob-content-md5")
+  kept == "" and r.code != 206 ? answers.header(r, "content-md5") : kept
+}
+
+// From the <Blob> of a list.
+fn in_list(blob: xml.Element) -> Properties {
+  let p = blob.child("Properties") ?? xml.element("Properties")
+  let v = fn(name: String) => p.value(name) ?? ""
+  Properties(
+    answers.number(v("Content-Length")),
+    v("Etag"),
+    dates.read(v("Last-Modified")),
+    dates.read(v("Creation-Time")),
+    BlobKind.from(v("BlobType")) catch _ { choices.BlockBlob },
+    Content(v("Content-Type"), v("Content-Encoding"), v("Content-Language"), v("Content-Disposition"), v("Cache-Control"), v("Content-MD5")),
+    tier(v("AccessTier")),
+    v("AccessTier"),
+    archive_state: v("ArchiveStatus"),
+    lease: state(v("LeaseState")),
+    copy: copy(v("CopyId"), v("CopyStatus"), v("CopyProgress"), v("CopyStatusDescription"), v("CopySource")),
+    keep_until: dates.read(v("ImmutabilityPolicyUntilDate")),
+    keep_mode: v("ImmutabilityPolicyMode"),
+    legal_hold: answers.is_true(v("LegalHold")),
+    tag_count: answers.number(v("TagCount")),
+    version: blob.value("VersionId") ?? "",
+    is_current: answers.is_true(blob.value("IsCurrentVersion") ?? ""),
+    encryption_scope: v("EncryptionScope"),
+    key_print: v("CustomerProvidedKeySha256"),
+    last_read: dates.read(v("LastAccessTime")),
+    expires: dates.read(v("Expiry-Time")),
+    sealed: answers.is_true(v("Sealed")),
+    sequence: answers.number(v("x-ms-blob-sequence-number")),
+    metadata: details.metadata_in(blob.child("Metadata"))
+  )
+}

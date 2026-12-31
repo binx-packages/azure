@@ -1,0 +1,166 @@
+/*
+  account: a storage account, with its blobs and its queues.
+
+  A session with a token opens the accounts that it has a role in. An account's key opens
+  everything in it: keep it for where there's no other way.
+*/
+
+import blobs.store.{Blobs}
+import calls.auth.{How}
+import calls.service.{Service}
+import calls.session.{Session}
+import core.addresses
+import core.clouds
+import core.kinds
+import core.settings.{Settings}
+import queues.store.{Queues}
+import storage.grants.{Grant}
+import storage.key.{StorageKey}
+import storage.{connection, sas}
+
+// What an account keeps, for a signed address of the account.
+enum Kept {
+  InBlobs
+  InQueues
+  InTables
+  InFiles
+
+  fn word(self) -> String {
+    match self {
+      InBlobs -> "blob"
+      InQueues -> "queue"
+      InTables -> "table"
+      InFiles -> "file"
+    }
+  }
+}
+
+// What of it such an address opens.
+enum Level {
+  // The account's own: its properties, the list of its containers.
+  ServiceLevel
+
+  // Containers and queues themselves.
+  ContainerLevel
+
+  // What's in them.
+  ObjectLevel
+}
+
+type Storage {
+  session: Session
+  account: String
+  how: How
+
+  // Where each service is, when it isn't at the usual place: "blob", "queue"...
+  private places: Map[String, String] = {}
+
+  // What a session's token is asked for, and the names of the servers.
+  private audience: String = ""
+  private suffix: String
+
+  fn blobs(self) -> Blobs {
+    Blobs(self.made("blob"), self.account)
+  }
+
+  fn queues(self) -> Queues {
+    Queues(self.made("queue"), self.account)
+  }
+
+  // Tables or files, for calls of your own: `storage.service(azure.InTables).get(...)`.
+  fn service(self, kept: Kept) -> Service {
+    self.made(kept.word())
+  }
+
+  /*
+    The same with the blobs or the queues at another address: a name of yours that leads
+    to the account, or a private one. What opens the account goes there.
+  */
+  fn at(self, kept: Kept, address: String) -> Storage! {
+    let _ = addresses.server_of(address, "the storage account's address")
+    if address.contains("?") {
+      return Invalid("azure: a storage account's address has no parameters: a signed one goes to azure.blob_at")
+    }
+    var s = self
+    s.places[kept.word()] = addresses.without_slash(address)
+    s
+  }
+
+  private fn made(self, word: String) -> Service {
+    let address = self.places[word] ?? "https://{self.account}.{word}.{self.suffix}"
+    let host = addresses.host_of(address)
+    let service = Service(self.session, host, address, self.how, self.audience, [host])
+    let versioned = service.with_header("x-ms-version", self.session.settings.storage_version)
+    word == "table" ? versioned.with_header("accept", "application/json;odata=minimalmetadata") : versioned
+  }
+
+  /*
+    A signature for the whole account, to put after the ? of any address in it. It takes
+    the account's key. One for a single container, blob or queue is safer:
+    `blob.signed_address(grant)`.
+
+      storage.signature(azure.grant([azure.CanRead], 3600), [azure.InBlobs], [azure.ObjectLevel])
+  */
+  fn signature(self, grant: Grant, kept: List[Kept], levels: List[Level]) -> String! {
+    let k = match self.how {
+      ByKey(k) -> k
+      _ -> return Invalid("azure: a signature for a whole account needs its key")
+    }
+    var services = ""
+    for one in [InBlobs, InQueues, InTables, InFiles] {
+      if kept.contains(one) {
+        services += one.word().slice(0, 1)
+      }
+    }
+    var which = ""
+    for pair in [ServiceLevel, ContainerLevel, ObjectLevel] {
+      if levels.contains(pair) {
+        which += match pair {
+          ServiceLevel -> "s"
+          ContainerLevel -> "c"
+          ObjectLevel -> "o"
+        }
+      }
+    }
+    if services == "" or which == "" {
+      return Invalid("azure: say which services and which levels the signature is for")
+    }
+    sas.for_account(k, services, which, grant, grants.FOR_ACCOUNTS, self.session.settings)
+  }
+}
+
+// ================================================================ making one
+
+// By its name, in the session's cloud, with the session's tokens.
+fn by_name(session: Session, account: String) -> Storage! {
+  addresses.check_name(account, "a storage account's name", 3, 24, false)
+  let place = clouds.place(clouds.StorageData, session.settings.cloud, session.settings.own_cloud)
+  let how = session.kind() == kinds.Anonymous ? auth.ByNobody : auth.ByToken("{place.audience}/.default")
+  Storage(session, account, how, audience: place.audience, suffix: session.settings.endpoints().storage)
+}
+
+// With the account's key.
+fn by_key(session: Session, k: StorageKey) -> Storage {
+  Storage(session, k.account, auth.ByKey(k), suffix: session.settings.endpoints().storage)
+}
+
+// With what a connection string says.
+fn by_connection(session: Session, c: connection.Connection) -> Storage! {
+  var how = auth.ByNobody
+  if c.key != "" {
+    how = auth.ByKey(key.storage_key(c.account, c.key)?)
+  } else if c.signature != "" {
+    how = auth.by_signature(c.signature)
+  }
+  Storage(session, c.account, how, c.places, suffix: c.suffix == "" ? session.settings.endpoints().storage : c.suffix)
+}
+
+// What a session without tokens needs to know.
+fn kind_of(c: connection.Connection) -> kinds.Kind {
+  c.key != "" ? kinds.AccountKey : kinds.SignedAddress
+}
+
+// For the settings of a caller that has none.
+fn usual() -> Settings {
+  Settings()
+}

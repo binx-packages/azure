@@ -1,0 +1,113 @@
+/*
+  key: a storage account's key, and the signature that it puts on each request ("Shared
+  Key"). The key itself never travels.
+*/
+
+import base64
+import core.addresses
+import crypto
+import url
+
+type StorageKey {
+  account: String
+
+  #[Sensitive]
+  key: Bytes
+
+  // HMAC-SHA256 of a text, in base64: what Azure compares.
+  fn sign(self, text: String) -> String {
+    base64.encode(crypto.hmac_sha256(self.key, text.to_bytes()))
+  }
+}
+
+// From the account's name and the key as the portal shows it, in base64.
+fn storage_key(account: String, key: String) -> StorageKey! {
+  addresses.check_name(account, "a storage account's name", 3, 24, false)
+  let bytes = match base64.decode(key.trim()) {
+    some(b) -> b
+    none -> return Invalid("azure: the account's key isn't base64")
+  }
+  if bytes.len() < 16 {
+    return Invalid("azure: the account's key is too short")
+  }
+  StorageKey(account, bytes)
+}
+
+// What a signature covers.
+type Going {
+  method: String
+
+  // As it's sent, encoded: "/menus/carte.pdf", and "comp=list" by "comp=list".
+  path: String
+  pairs: List[String]
+
+  // With names in small letters.
+  headers: Map[String, String]
+  length: Int
+}
+
+let STANDARD = [
+  "content-encoding",
+  "content-language",
+  "content-length",
+  "content-md5",
+  "content-type",
+  "date",
+  "if-modified-since",
+  "if-match",
+  "if-none-match",
+  "if-unmodified-since",
+  "range"
+]
+
+// The text that is signed: the method, the usual headers, all of Azure's own (x-ms-), and
+// what the request is about.
+fn text_to_sign(account: String, g: Going) -> String {
+  var lines = [g.method]
+  for name in STANDARD {
+    if name == "content-length" {
+      lines.push(g.length == 0 ? "" : "{g.length}")
+    } else {
+      lines.push(g.headers[name] ?? "")
+    }
+  }
+
+  for name in sorted(g.headers.keys()) {
+    if name.starts_with("x-ms-") {
+      lines.push("{name}:{one_line(g.headers[name] ?? "")}")
+    }
+  }
+
+  lines.push("/{account}{g.path}")
+  var values: Map[String, List[String]] = {}
+  for pair in g.pairs {
+    let cut = pair.find("=") ?? pair.len()
+    let name = decoded(pair.slice(0, cut)).lower()
+    var all = values[name] ?? []
+    all.push(decoded(pair.slice(cut < pair.len() ? cut + 1 : cut, pair.len())))
+    values[name] = all
+  }
+  for name in sorted(values.keys()) {
+    lines.push("{name}:{sorted(values[name] ?? []).join(",")}")
+  }
+  lines.join("\n")
+}
+
+private fn sorted(texts: List[String]) -> List[String] {
+  var out = texts
+  out.sort()
+  out
+}
+
+private fn decoded(text: String) -> String {
+  url.decode(text.replace("+", "%20"))
+}
+
+// Several spaces are one, and none at the ends.
+private fn one_line(value: String) -> String {
+  var out = value.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim()
+  while out.contains("  ") {
+    out = out.replace("  ", " ")
+  }
+  out
+}

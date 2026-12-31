@@ -1,0 +1,406 @@
+/*
+  request: one call, completed step by step, then sent.
+
+    let r = arm.request(azure.Put, path)
+      .query("api-version", "2021-04-01")
+      .json(Group("canadaeast"))
+      .send()
+
+  A call that failed in a way that can pass (too many calls, a server's error, no
+  answer) is made again after a pause, when doing it twice does no harm: GET, HEAD, PUT
+  and DELETE, and the others when you say so.
+*/
+
+import calls.auth
+import calls.challenge
+import calls.operations.{Operation}
+import calls.pages.{Pages}
+import calls.service.{Service}
+import calls.session
+import core.addresses
+import core.ids
+import core.kinds.{Method}
+import core.problems
+import core.settings.{Settings}
+import http
+import json
+import os
+import storage.key.{Going, StorageKey}
+import tokens.exchange
+import url
+
+type Request {
+  service: Service
+  method: Method
+  path: String
+  private pairs: List[String] = []
+  #[Sensitive]
+  private extra: Map[String, String] = {}
+  #[Sensitive]
+  private body: Bytes = "".to_bytes()
+  private body_type: String = ""
+  private repeat: Bool = false
+  private timeout_ms: Int = 0
+  private most_tries: Int = 0
+
+  // Words that no message may have.
+  #[Sensitive]
+  private secrets: List[String] = []
+
+  // The largest answer, when it isn't the settings', and who gets it piece by piece.
+  private most: Int = 0
+  private give: (fn(Bytes) -> !)? = none
+
+  // ================================================================ what to send
+
+  // A parameter after the ?. The same name twice sends both.
+  fn query(self, name: String, value: String) -> Request {
+    var r = self
+    r.pairs.push("{url.encode(name)}={url.encode(value)}")
+    r
+  }
+
+  // JSON, of any value.
+  fn json(self, value: Json) -> Request {
+    self.text(value, "application/json")
+  }
+
+  fn text(self, body: String, content_type: String) -> Request {
+    self.bytes(body.to_bytes(), content_type)
+  }
+
+  fn bytes(self, body: Bytes, content_type: String) -> Request {
+    var r = self
+    r.body = body
+    r.body_type = content_type
+    r
+  }
+
+  fn header(self, name: String, value: String) -> Request {
+    var r = self
+    r.extra[name.lower()] = value
+    r
+  }
+
+  // Only if it's still this version: Conflict when somebody changed it.
+  fn if_match(self, etag: String) -> Request {
+    self.header("if-match", etag)
+  }
+
+  // Only if it's another version than this one: `azure.is_unchanged(e)` when it isn't.
+  fn if_none_match(self, etag: String) -> Request {
+    self.header("if-none-match", etag)
+  }
+
+  // A secret that goes in this call: no message will have it.
+  fn hide(self, secret: String) -> Request {
+    var r = self
+    r.secrets.push(secret)
+    r
+  }
+
+  // ================================================================ limits
+
+  // Doing it twice does no harm: it can be tried again.
+  fn safe_to_repeat(self) -> Request {
+    var r = self
+    r.repeat = true
+    r
+  }
+
+  // The most for one try, instead of the settings' `timeout_ms`.
+  fn timeout(self, ms: Int) -> Request {
+    var r = self
+    r.timeout_ms = ms
+    r
+  }
+
+  // How many tries in all, instead of the settings' `tries`. 1: only one.
+  fn tries(self, n: Int) -> Request {
+    var r = self
+    r.most_tries = n
+    r
+  }
+
+  // ================================================================ sending
+
+  // The answer. One whose status isn't good is a failure (see core/problems.bx).
+  fn send(self) -> http.Response! {
+    if not self.is_repeatable() {
+      return self.attempt()
+    }
+    self.traced(fn() => self.repeated())
+  }
+
+  // The answer's JSON as a type of yours.
+  fn read[T](self) -> T! {
+    let r = self.send()
+    let value: T = json.decode(r.body) catch e {
+      return Failed("azure: {self.service.name}: the answer isn't what was expected: {problems.cut(e.message)}", {"status": "{r.code}"})
+    }
+    value
+  }
+
+  // Begins work that takes a while, and gives what to wait for (calls/operations.bx).
+  fn start(self) -> Operation! {
+    let r = self.send()
+    operations.started(self.service, self.method, self.local(), r)
+  }
+
+  // The pages of a list, beginning with this request.
+  fn pages(self) -> Pages {
+    pages.of(self)
+  }
+
+  // One try, whatever happens.
+  fn attempt(self) -> http.Response! {
+    self.traced(fn() => self.once(ids.new_id()))
+  }
+
+  private fn traced(self, run: fn() -> http.Response!) -> http.Response! {
+    let mine = self.service.session
+    let span = session.trace_start(mine, self.names())
+    let out: http.Response! = run()
+    session.trace_end(mine, span, what_happened(out))
+    out
+  }
+
+  private fn repeated(self) -> http.Response! {
+    // The same in all tries: Microsoft's support finds the call by it.
+    let id = ids.new_id()
+    let policy = session.policy_of(self.service.session)
+    (self.most_tries > 0 ? policy.tries(self.most_tries) : policy).run(fn() => self.once(id))
+  }
+
+  private fn is_repeatable(self) -> Bool {
+    self.repeat or self.method.is_repeatable()
+  }
+
+  // ---------------------------------------------------------------- one try
+
+  private fn once(self, id: String) -> http.Response! {
+    if not self.path.starts_with("/") or addresses.has_blank(self.path) or self.path.contains("#") {
+      return Invalid("azure: a path begins with /, and has no spaces: azure.path puts names in it")
+    }
+    var headers = self.service.common
+    headers["x-ms-client-request-id"] = id
+    headers = joined(headers, self.extra)
+    match self.service.how {
+      ByToken(scope) -> self.with_token(scope, headers)
+      ByKey(key) -> self.checked(self.exchange(self.signed(key, headers))?)
+      _ -> self.checked(self.exchange(headers)?)
+    }
+  }
+
+  // With the signature of the account's key, for this moment.
+  fn signed(self, key: StorageKey, headers: Map[String, String]) -> Map[String, String] {
+    var all = headers
+    if self.body_type != "" {
+      all["content-type"] = self.body_type
+    }
+    let parts = "{addresses.after_server(self.service.address)}{self.local()}".split("?")
+    let going = Going(self.method.text(), parts[0], parts.len() > 1 ? parts[1].split("&") : [], all, self.body.len())
+    let more = auth.signed(key, going)
+
+    // The client writes the body's type by itself.
+    let _ = all.remove("content-type")
+    joined(all, more)
+  }
+
+  // One request, or two when the service wants another token: the first one was taken
+  // back, or it's of the wrong tenant.
+  private fn with_token(self, scope: String, headers: Map[String, String]) -> http.Response! {
+    let s = self.service.session
+    let server = addresses.origin_of(self.service.address)
+    let want = session.want_for(s, server, scope)
+    let first = session.token_of(s, want, "")
+    var all = headers
+    all["authorization"] = "Bearer {first.text}"
+    let r = self.exchange(all)
+    if r.code != 401 {
+      return self.checked(r)
+    }
+
+    let said = challenge.read(r, self.service.address, self.service.audience, self.service.servers)
+    let other = said.tenant != "" and said.tenant.lower() != want.tenant.lower()
+    let better = session.want_after(s, want, server, said)
+    let second = session.token_of(s, better, other ? "" : first.text) catch e {
+      // The tenant isn't one to ask in, or its token can't be had: that says more than
+      // "401" does.
+      return e
+    }
+    if second.text == first.text {
+      return self.checked(r)
+    }
+    all["authorization"] = "Bearer {second.text}"
+    self.checked(self.exchange(all)?)
+  }
+
+  private fn exchange(self, headers: Map[String, String]) -> http.Response! {
+    let c = self.service.session.settings
+    var ask = client(c).with_headers(headers)
+    if self.timeout_ms > 0 {
+      ask = ask.timeout(self.timeout_ms)
+    }
+    if self.most > 0 {
+      ask = ask.max_size(self.most)
+    }
+    match self.give {
+      some(give) -> ask = ask.each_part(give)
+      none -> {}
+    }
+    if self.body_type != "" {
+      ask = ask.with_bytes(self.body, self.body_type)
+    } else if self.body.len() > 0 {
+      ask = ask.with_bytes(self.body, "application/octet-stream")
+    }
+
+    // The signature of a signed address goes last, and in no message.
+    let signature = auth.query_of(self.service.how)
+    let local = self.local()
+    let full = signature == "" ? local : "{local}{local.contains("?") ? "&" : "?"}{signature}"
+    ask.send(self.method.text(), "{self.service.address}{full}") catch e {
+      return problems.no_answer(self.service.name, e, self.hidden())
+    }
+  }
+
+  // The path with its parameters, without a signature.
+  fn local(self) -> String {
+    var pairs = self.pairs
+    let q = self.path.find("?") ?? -1
+    let said = q >= 0 and "&{self.path.slice(q + 1, self.path.len()).lower()}".contains("&api-version=")
+    let asked = pairs.filter(fn(p) => p.lower().starts_with("api-version=")).len() > 0
+    if self.service.version != "" and not said and not asked {
+      pairs.push("api-version={url.encode(self.service.version)}")
+    }
+    if pairs.len() == 0 {
+      return self.path
+    }
+    "{self.path}{q >= 0 ? "&" : "?"}{pairs.join("&")}"
+  }
+
+  private fn hidden(self) -> List[String] {
+    var out = self.secrets
+    out.append(auth.secrets_of(self.service.how))
+    out
+  }
+
+  private fn checked(self, r: http.Response) -> http.Response! {
+    if r.code >= 200 and r.code < 300 {
+      return r
+    }
+    if r.code == 304 {
+      return Failed("azure: {self.service.name}: it hasn't changed", {"status": "304", "code": UNCHANGED})
+    }
+    problems.of(self.service.name, r, self.hidden())
+  }
+
+  // What the tracer hears, by OpenTelemetry's names.
+  private fn names(self) -> List[String] {
+    [
+      "rpc.system",
+      "azure-api",
+      "http.request.method",
+      self.method.text(),
+      "server.address",
+      self.service.name,
+      "url.path",
+      self.path.split("?")[0]
+    ]
+  }
+}
+
+private fn joined(first: Map[String, String], more: Map[String, String]) -> Map[String, String] {
+  var out = first
+  for name in more.keys() {
+    out[name] = more[name] ?? ""
+  }
+  out
+}
+
+// ================================================================ for batches
+
+// A request without a body, signed and written as text, to go inside another one.
+fn as_text(r: Request) -> String! {
+  var headers = r.extra
+  match r.service.how {
+    ByToken(scope) -> {
+      let s = r.service.session
+      let want = session.want_for(s, addresses.origin_of(r.service.address), scope)
+      headers["authorization"] = "Bearer {session.token_of(s, want, "")?.text}"
+    }
+    ByKey(key) -> headers = r.signed(key, headers)
+    _ -> {}
+  }
+  let signature = auth.query_of(r.service.how)
+  let local = "{addresses.after_server(r.service.address)}{r.local()}"
+  let full = signature == "" ? local : "{local}{local.contains("?") ? "&" : "?"}{signature}"
+  var lines = ["{r.method.text()} {full} HTTP/1.1"]
+  for name in headers.keys() {
+    lines.push("{name}: {(headers[name] ?? "").replace("\r", "").replace("\n", "")}")
+  }
+  lines.push("content-length: 0")
+  "{lines.join("\r\n")}\r\n"
+}
+
+// ================================================================ for downloads
+
+// A request that gets a file as it is, not packed for the way, with at most `most` bytes.
+fn limited(r: Request, most: Int) -> Request {
+  var out = r.header("accept-encoding", "identity")
+  out.most = most
+  out
+}
+
+// One whose answer goes to `give`, a piece at a time.
+fn streamed(r: Request, give: fn(Bytes) -> !) -> Request {
+  var out = r.header("accept-encoding", "identity")
+  out.give = give
+  out
+}
+
+// ================================================================ what isn't new
+
+let UNCHANGED = "NotModified"
+
+// Whether a failure says that nothing changed since the version you have
+// (`if_none_match`).
+fn is_unchanged(e: Error) -> Bool {
+  (e.fields["code"] ?? "") == UNCHANGED
+}
+
+private fn what_happened(got: http.Response!) -> List[String] {
+  match got {
+    ok(r) -> ["http.response.status_code", "{r.code}"]
+    err(e) -> {
+      var out = ["error.type", e.fields["code"] ?? e.fields["status"] ?? "Unavailable", "error.message", e.message]
+      for name in ["status", "request_id", "client_request_id", "tries"] {
+        match e.fields[name] {
+          some(value) -> {
+            out.push(name == "status" ? "http.response.status_code" : "azure.{name}")
+            out.push(value)
+          }
+          none -> {}
+        }
+      }
+      out
+    }
+  }
+}
+
+// A client with the settings' limits and certificates. It follows no redirect.
+fn client(c: Settings) -> http.Pending {
+  let me = "{exchange.AGENT} binx/{os.binx_version()}"
+  var ask = (
+    http
+    .timeout(c.timeout_ms)
+    .connect_timeout(c.connect_timeout_ms)
+    .max_size(c.max_answer)
+    .without_redirecting()
+    .with_headers({"User-Agent": c.agent == "" ? me : "{c.agent} {me}"})
+  )
+  if c.ca_file != "" {
+    ask = ask.with_ca(c.ca_file)
+  }
+  c.certificate == "" ? ask : ask.with_cert(c.certificate, c.certificate_key)
+}

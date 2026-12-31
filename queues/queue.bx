@@ -1,0 +1,290 @@
+/*
+  queue: messages that wait until somebody does the work.
+
+    let orders = session.storage("montrealshop")?.queues().queue("commandes")
+    orders.send("{order.id}")
+
+    for m in orders.receive(10, 60) {
+      ship(m.text)
+      m.delete()
+    }
+
+  A message that's received is hidden from the others for some seconds. Whoever finishes
+  deletes it; if nobody does, it comes back, so none is lost, and some can come twice.
+*/
+
+import base64
+import core.addresses
+import core.dates
+import core.kinds.{Method}
+import calls.request.{Request}
+import http
+import queues.store.{Queues}
+import storage.answers
+import storage.details
+import storage.grants.{Grant}
+import storage.policies.{Policy}
+import time
+import url
+import xml
+
+// Azure's own limit, as it travels.
+let LARGEST = 65_536
+
+type Sending {
+  // Nobody sees it before this many seconds.
+  delay_seconds: Int = 0
+
+  // How long it stays when nobody takes it: 7 days, -1 for ever.
+  life_seconds: Int = 604_800
+
+  // Tries again after no answer. The first one can have arrived, and the message is then
+  // there twice.
+  repeat: Bool = false
+}
+
+type QueueProperties {
+  // About how many messages there are, hidden ones too.
+  messages: Int
+  metadata: Map[String, String]
+}
+
+type Queue {
+  private store: Queues
+  name: String
+  private packed: Bool = false
+
+  // Messages travel in base64, which other programs may expect (Azure Functions do), and
+  // which any text and bytes can go through.
+  fn in_base64(self) -> Queue {
+    var q = self
+    q.packed = true
+    q
+  }
+
+  fn address(self) -> String {
+    "{self.store.service.address}/{self.name}"
+  }
+
+  // ================================================================ messages
+
+  fn send(self, text: String) -> Message! {
+    self.send_with(text, Sending())
+  }
+
+  fn send_with(self, text: String, how: Sending) -> Message! {
+    let r = (
+      self
+      .ask(kinds.Post, "/messages", "")
+      .query("visibilitytimeout", "{how.delay_seconds}")
+      .query("messagettl", "{how.life_seconds}")
+    )
+    let ready = answers.with_xml(r, self.body(text)?)
+    let got = (how.repeat ? ready.safe_to_repeat() : ready).send()
+    let all = self.messages(got, text)
+    if all.len() != 1 {
+      return Failed("azure: {self.name}: the answer doesn't have the message that was sent")
+    }
+    all[0]
+  }
+
+  // Up to 32 messages, hidden from everybody else for this many seconds (up to 7 days).
+  // An empty list when there are none.
+  fn receive(self, most: Int, hidden_seconds: Int) -> List[Message]! {
+    let r = self.ask(kinds.Get, "/messages", "").query("numofmessages", "{checked(most)?}")
+    self.messages(r.query("visibilitytimeout", "{hidden_seconds}").send()?, "")
+  }
+
+  // Up to 32 messages without taking them: others still see them, and they can't be
+  // deleted.
+  fn peek(self, most: Int) -> List[Message]! {
+    let r = self.ask(kinds.Get, "/messages", "").query("numofmessages", "{checked(most)?}")
+    self.messages(r.query("peekonly", "true").send()?, "")
+  }
+
+  // Deletes all messages. Trying again goes on where a long one stopped.
+  fn clear(self) -> ! {
+    let _ = self.ask(kinds.Delete, "/messages", "").send()
+  }
+
+  // A message by its id and receipt, which another program received.
+  fn message(self, id: String, receipt: String) -> Message {
+    Message(self, id, "", receipt)
+  }
+
+  // ================================================================ the queue
+
+  // Makes it. One that's there with the same metadata is fine.
+  fn create(self) -> ! {
+    self.create_with({})
+  }
+
+  fn create_with(self, metadata: Map[String, String]) -> ! {
+    let _ = answers.with_headers(self.ask(kinds.Put, "", ""), details.metadata(metadata)?).send()
+  }
+
+  // Deletes it with all its messages.
+  fn delete(self) -> ! {
+    let _ = self.ask(kinds.Delete, "", "").send()
+  }
+
+  fn properties(self) -> QueueProperties! {
+    let r = self.ask(kinds.Get, "", "metadata").send()
+    QueueProperties(answers.number(answers.header(r, "x-ms-approximate-messages-count")), details.metadata_of(r))
+  }
+
+  fn exists(self) -> Bool! {
+    match self.properties() {
+      ok(_) -> true
+      err(e) -> match e.kind {
+        NotFound -> false
+        _ -> return e
+      }
+    }
+  }
+
+  // Replaces its metadata.
+  fn set_metadata(self, values: Map[String, String]) -> ! {
+    let _ = answers.with_headers(self.ask(kinds.Put, "", "metadata"), details.metadata(values)?).send()
+  }
+
+  // The policies that signed addresses can name.
+  fn policies(self) -> List[Policy]! {
+    let r = self.ask(kinds.Get, "", "acl").send()
+    policies.read(answers.read(self.store.service.name, r, "SignedIdentifiers")?)
+  }
+
+  fn set_policies(self, all: List[Policy]) -> ! {
+    let _ = answers.with_xml(self.ask(kinds.Put, "", "acl"), policies.to_xml(all, grants.FOR_QUEUES)?).send()
+  }
+
+  // An address that opens the queue for whoever has it, for a while: with CanRead (peek),
+  // CanAdd, CanUpdate and CanProcess (receive and delete).
+  fn signed_address(self, grant: Grant) -> String! {
+    "{self.address()}?{self.store.sign(self.name, grant)?}"
+  }
+
+  // ================================================================ for this package
+
+  fn ask(self, method: Method, path: String, comp: String) -> Request {
+    let r = self.store.service.request(method, "/{self.name}{path}")
+    comp == "" ? r : r.query("comp", comp)
+  }
+
+  fn body(self, text: String) -> String! {
+    let sent = self.packed ? base64.encode(text.to_bytes()) : text
+    if sent.len() > LARGEST {
+      return Invalid("azure: a message has at most {LARGEST} bytes, and this one {sent.len()}{self.packed ? " in base64" : ""}")
+    }
+    var w = xml.writer()
+    w.declaration()
+    w.start("QueueMessage", [])
+    w.element("MessageText", sent)
+    w.end()
+    w.done() catch _ {
+      return Invalid("azure: the message has something that XML can't have: send it with in_base64()")
+    }
+  }
+
+  // `sent`: the text, for the answer to `send`, which doesn't have it.
+  private fn messages(self, r: http.Response, sent: String) -> List[Message]! {
+    let root = answers.read(self.store.service.name, r, "QueueMessagesList")
+    var out: List[Message] = []
+    for e in root.children_named("QueueMessage") {
+      let v = fn(name: String) => e.value(name) ?? ""
+      var text = v("MessageText")
+      if text == "" {
+        text = sent
+      } else if self.packed {
+        text = (base64.decode(text) ?? "".to_bytes()).to_string() ?? ""
+        if text == "" {
+          return Invalid("azure: {self.name}: the message {v("MessageId")} isn't text in base64", {"message": v("MessageId"), "receipt": v("PopReceipt")})
+        }
+      }
+      out.push(Message(
+        self,
+        v("MessageId"),
+        text,
+        v("PopReceipt"),
+        answers.number(v("DequeueCount")),
+        dates.read(v("InsertionTime")),
+        dates.read(v("ExpirationTime")),
+        dates.read(v("TimeNextVisible"))
+      ))
+    }
+    out
+  }
+}
+
+type Message {
+  private queue: Queue
+  id: String
+  text: String
+
+  // What proves that you received it. It changes with each `extend`.
+  receipt: String
+
+  // How many times it was received. One that comes back again and again is one that no
+  // program can handle: put it aside.
+  tries: Int = 0
+  sent_at: time.Time? = none
+  ends_at: time.Time? = none
+
+  // When others see it again.
+  visible_at: time.Time? = none
+
+  // The work is done: nobody gets it any more. Invalid (PopReceiptMismatch) when it was
+  // hidden for too short a time, and somebody else has it now.
+  fn delete(self) -> ! {
+    let _ = self.ask(kinds.Delete).send() catch NotFound(e) {
+      // The first try deleted it, and its answer was lost.
+      if ((e.fields["tries"] ?? "").to_int() ?? 1) > 1 {
+        return
+      }
+      return e
+    }
+  }
+
+  // Hides it for this many seconds from now, for work that takes longer. Go on with the
+  // message that this gives.
+  fn extend(self, seconds: Int) -> Message! {
+    self.changed(self.ask(kinds.Put).query("visibilitytimeout", "{seconds}"), self.text)
+  }
+
+  // The same with another text, to say how far the work is.
+  fn update(self, text: String, seconds: Int) -> Message! {
+    let r = self.ask(kinds.Put).query("visibilitytimeout", "{seconds}")
+    self.changed(answers.with_xml(r, self.queue.body(text)?), text)
+  }
+
+  private fn changed(self, r: Request, text: String) -> Message! {
+    let got = r.send()
+    var m = self
+    m.text = text
+    m.receipt = answers.header(got, "x-ms-popreceipt")
+    m.visible_at = answers.date(got, "x-ms-time-next-visible")
+    m
+  }
+
+  private fn ask(self, method: Method) -> Request! {
+    if self.receipt == "" {
+      return Invalid("azure: a message that was only looked at can't be changed: receive it")
+    }
+    self.queue.ask(method, "/messages/{url.encode(self.id)}", "").query("popreceipt", self.receipt)
+  }
+}
+
+private fn checked(most: Int) -> Int! {
+  if most < 1 or most > 32 {
+    return Invalid("azure: 1 to 32 messages at once, not {most}")
+  }
+  most
+}
+
+fn of(store: Queues, name: String) -> Queue {
+  Queue(store, name)
+}
+
+fn check_name(name: String) -> ! {
+  addresses.check_name(name, "a queue's name", 3, 63, true)
+}

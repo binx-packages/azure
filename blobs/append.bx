@@ -1,0 +1,97 @@
+/*
+  append: a blob that only grows at its end, for logs.
+
+    let log = blob.appending()
+    log.create()
+    log.append("2026-12-31 commande 1042\n".to_bytes())
+
+  Adding twice isn't adding once. So a request that got no answer isn't made again, unless
+  you say at which byte it goes: `append_at` can be tried again, since Azure refuses the
+  second one.
+*/
+
+import base64
+import blobs.blob.{Blob}
+import blobs.upload
+import calls.request.{Request}
+import core.kinds
+import crypto
+import storage.answers.{Changed}
+import storage.details.{Content}
+
+type Appended {
+  // Where it begins in the blob.
+  at: Int
+  etag: String
+  blocks: Int
+}
+
+type AppendPart {
+  private blob: Blob
+  private largest: Int = 0
+
+  // Makes it, empty. One that's there is replaced: `blob.if_new().appending()` says no.
+  fn create(self) -> Changed! {
+    self.create_with(Content(), {}, {})
+  }
+
+  fn create_with(self, content: Content, metadata: Map[String, String], tags: Map[String, String]) -> Changed! {
+    var r = answers.with_headers(self.blob.on_data(self.blob.ask(kinds.Put, "")), content.headers())
+    r = answers.with_headers(r, details.metadata(metadata)?).header("x-ms-blob-type", "AppendBlob")
+    if tags.len() > 0 {
+      r = r.header("x-ms-tags", details.tags_header(tags)?)
+    }
+    answers.changed(r.send()?)
+  }
+
+  // Conflict instead of a blob larger than this.
+  fn at_most(self, bytes: Int) -> AppendPart {
+    var a = self
+    a.largest = bytes
+    a
+  }
+
+  // Adds these bytes at the end, up to 100 MB. A failure without an answer
+  // (Unavailable) can mean that they were added: `append_at` knows.
+  fn append(self, data: Bytes) -> Appended! {
+    self.added(self.with(data).tries(1))
+  }
+
+  // Adds them only if the blob has this many bytes now. Trying again does no harm: a
+  // Conflict with the code AppendPositionConditionNotMet can be your own first try.
+  fn append_at(self, position: Int, data: Bytes) -> Appended! {
+    self.added(self.with(data).header("x-ms-blob-condition-appendpos", "{position}"))
+  }
+
+  // Adds `count` bytes of another address, which Azure reads itself.
+  fn append_address(self, address: String, first: Int, count: Int) -> Appended! {
+    self.added(upload.source_range(upload.copy_source(self.request(), address)?, first, count)?.tries(1))
+  }
+
+  // Closes it: nobody adds anything any more.
+  fn seal(self) -> Changed! {
+    answers.changed(self.blob.ask(kinds.Put, "seal").send()?)
+  }
+
+  private fn request(self) -> Request {
+    let r = self.blob.on_data(self.blob.ask(kinds.Put, "appendblock"))
+    self.largest > 0 ? r.header("x-ms-blob-condition-maxsize", "{self.largest}") : r
+  }
+
+  private fn with(self, data: Bytes) -> Request {
+    self.request().header("content-md5", base64.encode(crypto.md5(data))).bytes(data, "application/octet-stream")
+  }
+
+  private fn added(self, r: Request) -> Appended! {
+    let got = r.send()
+    Appended(
+      answers.number(answers.header(got, "x-ms-blob-append-offset")),
+      answers.header(got, "etag"),
+      answers.number(answers.header(got, "x-ms-blob-committed-block-count"))
+    )
+  }
+}
+
+fn of(blob: Blob) -> AppendPart {
+  AppendPart(blob)
+}

@@ -1,0 +1,234 @@
+/*
+  session: credentials with their fresh tokens, for all the services of a program. Make
+  one when the program starts: every process can use it, and they share its tokens.
+*/
+
+import calls.auth
+import calls.challenge.{Challenge}
+import calls.service.{Service}
+import core.addresses
+import core.clouds.{Api}
+import core.kinds.{Kind}
+import core.settings.{Settings}
+import credentials.chain.{Chain}
+import credentials.simple
+import retry
+import shared
+import storage.account.{Storage}
+import storage.sas.{DelegationKey}
+import tokens.keeper
+import tokens.source.{Source, Want}
+import tokens.token.{Token}
+import vault.vault.{Vault}
+
+// Who hears about each call (see `traced`).
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+type Session {
+  settings: Settings
+  private said_kind: Kind
+  private chain: Chain?
+  private source: Source
+
+  // `none` when there are no tokens to keep: with an account's key, or no credentials.
+  private keeper: keeper.Keeper?
+
+  // The tenants of services that aren't in the credentials' own, once they've said it.
+  private tenants: shared.Table[String, String]
+
+  // Keys to sign addresses with, that Azure gave for a token.
+  private delegations: shared.Table[String, DelegationKey]
+  private policy: retry.Policy? = none
+  private tracer: Tracer? = none
+
+  // ================================================================ tokens
+
+  /*
+    A token that's good now, for a client of another kind: a database's password, a
+    websocket.
+
+      let password = session.token(azure.SqlDatabase)?.text
+  */
+  fn token(self, api: Api) -> Token! {
+    self.token_for("{clouds.place(api, self.settings.cloud, self.settings.own_cloud)?.audience}/.default")
+  }
+
+  // The same by the scope's whole name: "api://orders/Orders.Read".
+  fn token_for(self, scope: String) -> Token! {
+    if scope == "" {
+      return Invalid("azure: a token is for something: https://vault.azure.net/.default")
+    }
+    self.token_in(scope, "")
+  }
+
+  // The same of another tenant, which the settings' `other_tenants` allow.
+  fn token_in(self, scope: String, tenant: String) -> Token! {
+    token_of(self, Want(scope, tenant, settings: self.settings), "")
+  }
+
+  // `authorization: Bearer ...`, for a service. Ask for each request: the token changes.
+  fn headers(self, api: Api) -> Map[String, String]! {
+    let t = self.token(api)
+    { "authorization": "Bearer {t.text}" }
+  }
+
+  // The kind of the credentials. With `azure.session()`, which of the places gave the
+  // first token.
+  fn kind(self) -> Kind {
+    match self.chain {
+      some(c) -> c.kind()
+      none -> self.said_kind
+    }
+  }
+
+  // ================================================================ services
+
+  /*
+    One of Azure's services that has one address for everybody:
+
+      let arm = session.service(azure.ResourceManager)
+      let answer: Groups = arm.get('/subscriptions/{id}/resourcegroups?api-version=2021-04-01')
+  */
+  fn service(self, api: Api) -> Service! {
+    let place = clouds.place(api, self.settings.cloud, self.settings.own_cloud)
+    if place.address == "" {
+      return Invalid("azure: each resource of this service has its own address: session.service_at(api, \"https://...\")")
+    }
+    self.made(place, place.address)
+  }
+
+  /*
+    A service whose resources have their own servers:
+
+      session.service_at(azure.AppConfiguration, "https://montreal-shop.azconfig.io")
+
+    The token goes to servers of that service only. For one with a name of yours, say what
+    the token is for: `session.service_at(azure.OwnApi("api://orders"), "https://orders.example.qc.ca")`.
+  */
+  fn service_at(self, api: Api, address: String) -> Service! {
+    let place = clouds.place(api, self.settings.cloud, self.settings.own_cloud)
+    let server = addresses.server_of(address, "the service's address")
+    if place.servers.len() > 0 and not clouds.belongs(server, place.servers) and not addresses.is_here(address) {
+      return Forbidden("azure: {server} isn't one of the servers of {place.audience} (they end with {place.servers.join(" or ")}): it would get a token that opens them. If it's yours, say azure.OwnApi(\"{place.audience}\")")
+    }
+    self.made(place, address)
+  }
+
+  private fn made(self, place: clouds.Place, address: String) -> Service {
+    let how = self.said_kind == kinds.Anonymous ? auth.ByNobody : auth.ByToken("{place.audience}/.default")
+    let clean = addresses.without_slash(address)
+    let servers = place.servers.len() > 0 ? place.servers : [addresses.host_of(clean).lower()]
+    Service(self, addresses.host_of(clean), clean, how, place.audience, servers)
+  }
+
+  // A storage account, by its name: its blobs and its queues.
+  fn storage(self, name: String) -> Storage! {
+    account.by_name(self, name)
+  }
+
+  // A vault of Key Vault, by its name: its secrets.
+  fn vault(self, name: String) -> Vault! {
+    vault.by_name(self, name)
+  }
+
+  // ================================================================ how
+
+  // The same with your own way of trying again: with a budget or a breaker, say, of the
+  // package retry.
+  fn with_retries(self, policy: retry.Policy) -> Session {
+    var s = self
+    s.policy = policy
+    s
+  }
+
+  /*
+    The same, with each call reported: `start` gets names and values, as OpenTelemetry
+    calls them, and gives back a text of yours; `end` gets that text and what happened.
+  */
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Session {
+    var s = self
+    s.tracer = Tracer(start, end)
+    s
+  }
+
+  // Ends the process that keeps the tokens. A program that uses its session until it
+  // ends doesn't need it.
+  fn close(self) {
+    match self.keeper {
+      some(k) -> k.close()
+      none -> {}
+    }
+    self.source.close()
+  }
+}
+
+// ================================================================ for the calls
+
+fn token_of(s: Session, want: Want, refused: String) -> Token! {
+  match s.keeper {
+    some(k) -> refused == "" ? k.token(want)? : k.instead_of(want, refused)?
+    none -> Unauthorized("azure: this session has no credentials that give tokens")
+  }
+}
+
+// What to ask for a service, in the tenant that it said it's in.
+fn want_for(s: Session, server: String, scope: String) -> Want {
+  Want(scope, s.tenants.get(server) ?? "", settings: s.settings)
+}
+
+// The same after a challenge. The tenant is remembered for the next calls.
+fn want_after(s: Session, want: Want, server: String, c: Challenge) -> Want {
+  var w = want
+  w.claims = c.claims
+  if c.tenant != "" {
+    w.tenant = c.tenant
+    if s.tenants.len() < 10_000 {
+      s.tenants.put(server, c.tenant)
+    }
+  }
+  w
+}
+
+fn delegations(s: Session) -> shared.Table[String, DelegationKey] {
+  s.delegations
+}
+
+// The session's way of trying again: yours, or the one of the settings.
+fn policy_of(s: Session) -> retry.Policy {
+  let c = s.settings
+  let usual = retry.exponential(c.first_pause_ms).longest(c.longest_pause_ms).tries(c.tries).patience(c.patience_ms)
+  s.policy ?? (c.all_tries_ms > 0 ? usual.within(c.all_tries_ms) : usual)
+}
+
+// Tells the tracer that a call begins. "" when nobody listens.
+fn trace_start(s: Session, names: List[String]) -> String {
+  match s.tracer {
+    some(t) -> t.start(names)
+    none -> ""
+  }
+}
+
+fn trace_end(s: Session, token: String, names: List[String]) {
+  match s.tracer {
+    some(t) -> t.end(token, names)
+    none -> {}
+  }
+}
+
+// ================================================================ making one
+
+fn from_source(source: Source, kind: Kind, settings: Settings) -> Session {
+  Session(settings, kind, none, source, keeper.start(source, settings), shared.table(), shared.table())
+}
+
+fn from_chain(c: Chain, settings: Settings) -> Session {
+  Session(settings, c.kind(), c, c, keeper.start(c, settings), shared.table(), shared.table())
+}
+
+// One that has no tokens.
+fn without_tokens(kind: Kind, settings: Settings) -> Session {
+  Session(settings, kind, none, simple.Nobody(), none, shared.table(), shared.table())
+}

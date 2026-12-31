@@ -1,0 +1,101 @@
+/*
+  service: one of Azure's services, or one of yours that takes Entra's tokens.
+*/
+
+import calls.auth.{How}
+import calls.operations.{Operation}
+import calls.pages.{Pages}
+import calls.request.{Request}
+import calls.session.{Session}
+import core.kinds.{Method}
+
+type Service {
+  session: Session
+
+  // Its server, "management.azure.com", for messages and tracing.
+  name: String
+
+  // Where calls go: "https://management.azure.com".
+  address: String
+
+  // How its calls say who makes them.
+  how: How
+
+  // What its tokens are for, and what the names of the servers that may get one end with.
+  audience: String = ""
+  servers: List[String] = []
+
+  // What goes with each call.
+  common: Map[String, String] = {}
+  version: String = ""
+
+  // The version of the service's interface, for each call whose path doesn't say one:
+  // "2021-04-01" becomes ?api-version=2021-04-01.
+  fn with_version(self, version: String) -> Service {
+    var s = self
+    s.version = version
+    s
+  }
+
+  // A header for each call.
+  fn with_header(self, name: String, value: String) -> Service {
+    var s = self
+    s.common[name.lower()] = value
+    s
+  }
+
+  // The same without saying who calls, for what everybody may read.
+  fn without_credentials(self) -> Service {
+    var s = self
+    s.how = auth.ByNobody
+    s
+  }
+
+  // ================================================================ calls
+
+  /*
+    A call to complete: parameters, a body, headers, limits. `azure.path` puts names in
+    the path.
+
+      let r = arm.request(azure.Get, '/subscriptions').query("api-version", "2022-12-01").send()
+  */
+  fn request(self, method: Method, path: String) -> Request {
+    Request(self, method, path)
+  }
+
+  // GET, and the answer's JSON as a type of yours.
+  fn get[T](self, path: String) -> T! {
+    self.request(kinds.Get, path).read()
+  }
+
+  // POST with JSON. It isn't tried again after a failure, unless you say that it's safe:
+  // `request(azure.Post, path).json(body).safe_to_repeat()`.
+  fn post[T](self, path: String, body: Json) -> T! {
+    self.request(kinds.Post, path).json(body).read()
+  }
+
+  fn put[T](self, path: String, body: Json) -> T! {
+    self.request(kinds.Put, path).json(body).read()
+  }
+
+  fn patch[T](self, path: String, body: Json) -> T! {
+    self.request(kinds.Patch, path).json(body).read()
+  }
+
+  fn delete(self, path: String) -> ! {
+    let _ = self.request(kinds.Delete, path).send()
+  }
+
+  // ================================================================ more than one call
+
+  // The pages of a list (calls/pages.bx).
+  fn pages(self, path: String) -> Pages {
+    self.request(kinds.Get, path).pages()
+  }
+
+  // Work that Azure does meanwhile, by the ticket that `ticket()` gave, maybe to another
+  // program (calls/operations.bx).
+  fn operation(self, ticket: String) -> Operation! {
+    operations.from_ticket(self, ticket)
+  }
+}

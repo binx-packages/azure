@@ -1,0 +1,117 @@
+/*
+  challenge: a service that doesn't take a token says which one it wants:
+
+    WWW-Authenticate: Bearer authorization="https://login.microsoftonline.com/TENANT",
+      resource="https://vault.azure.net"
+
+  That comes from a server which may not be who it says. So nothing in it decides where a
+  secret goes: the place to sign in is the cloud's, the token is for the service that the
+  program named, and another tenant is asked only when the settings allow it. A challenge
+  about something else than the server that sent it ends the call.
+*/
+
+import base64
+import core.addresses
+import core.clouds
+import core.problems
+import http
+
+type Challenge {
+  // "" when it says none, or the same for both.
+  tenant: String = ""
+  claims: String = ""
+
+  fn is_empty(self) -> Bool {
+    self.tenant == "" and self.claims == ""
+  }
+}
+
+/*
+  What a 401 of the server at `address` wants, for a token of the service `audience`.
+  Forbidden when it asks for a token of something else.
+*/
+fn read(r: http.Response, address: String, audience: String, servers: List[String]) -> Challenge! {
+  var out = Challenge()
+  for h in r.headers {
+    if h.name.lower() == "www-authenticate" and h.value.trim().lower().starts_with("bearer") {
+      let said = parameters(h.value.trim().slice(6, h.value.trim().len()))
+      let resource = said["resource"] ?? said["resource_id"] ?? without_default(said["scope"] ?? "")
+      if resource != "" {
+        check(resource, address, audience, servers)
+      }
+      let place = said["authorization"] ?? said["authorization_uri"] ?? ""
+      if place != "" {
+        out.tenant = tenant_of(place)
+      }
+      if (said["error"] ?? "") == "insufficient_claims" {
+        out.claims = claims(said["claims"] ?? "")
+      }
+    }
+  }
+  out
+}
+
+private fn without_default(scope: String) -> String {
+  scope.ends_with("/.default") ? scope.slice(0, scope.len() - 9) : scope
+}
+
+// The resource has to be the one that the program asked for, or a part of the name of the
+// server that wants it: "https://vault.azure.net" for "shop.vault.azure.net".
+private fn check(resource: String, address: String, audience: String, servers: List[String]) -> ! {
+  let name = addresses.host_of(resource)
+  let same = addresses.without_slash(resource).lower() == addresses.without_slash(audience).lower()
+  let mine = name != "" and clouds.belongs(name, servers) and clouds.belongs(addresses.host_of(address).lower(), [name])
+  if not same and not mine {
+    return Forbidden("azure: the server asked for a token of {problems.cut(resource)}, which isn't the service that was called: it gets none", {"code": "CHALLENGE"})
+  }
+}
+
+// The first part of the path: "https://login.microsoftonline.com/TENANT/oauth2/authorize".
+private fn tenant_of(place: String) -> String {
+  let parts = addresses.after_server(place).split("/")
+  let tenant = parts.len() > 1 ? parts[1] : ""
+  match tenant {
+    "common", "organizations", "consumers" -> ""
+    _ -> {
+      let fine = addresses.check_id(tenant, "the tenant")
+      match fine {
+        ok -> tenant
+        err(_) -> ""
+      }
+    }
+  }
+}
+
+// In base64, with or without its = at the end.
+private fn claims(text: String) -> String {
+  let bytes = base64.url_decode(text.replace("=", "").replace("+", "-").replace("/", "_")) ?? "".to_bytes()
+  bytes.to_string() ?? ""
+}
+
+/*
+  `realm="", authorization="https://..., x", error=insufficient_claims` as names and
+  values. Azure Storage has no commas between them, and no quotes.
+*/
+private fn parameters(text: String) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  var at = 0
+  while at < text.len() {
+    let equal = text.find("=", at) ?? text.len()
+    let name = text.slice(at, equal).replace(",", " ").trim().lower()
+    var from = equal + 1
+    var end = text.len()
+    if from < text.len() and text.byte(from) == 34 {
+      from += 1
+      end = text.find("\"", from) ?? text.len()
+      at = end + 1
+    } else {
+      let start = from < text.len() ? from : text.len()
+      end = text.find_any([",", " "], start) ?? text.len()
+      at = end + 1
+    }
+    if from <= end and name != "" {
+      out[name] = text.slice(from, end)
+    }
+  }
+  out
+}

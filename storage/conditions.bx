@@ -1,0 +1,46 @@
+/*
+  conditions: "only if": what has to be true of a blob or a container for a call to do
+  its work. When it isn't, the failure is Conflict (or `azure.is_unchanged(e)`, for
+  reading something that hasn't changed).
+*/
+
+import calls.request.{Request}
+import core.dates
+import time
+
+type Conditions {
+  if_match: String = ""
+  if_none_match: String = ""
+  modified_since: time.Time? = none
+  unmodified_since: time.Time? = none
+
+  // A question about the blob's tags: "\"city\" = 'Laval'".
+  if_tags: String = ""
+  lease: String = ""
+
+  // The request with these conditions.
+  fn on(self, request: Request) -> Request {
+    var r = request
+    let words = [
+      ["if-match", self.if_match],
+      ["if-none-match", self.if_none_match],
+      ["if-modified-since", date(self.modified_since)],
+      ["if-unmodified-since", date(self.unmodified_since)],
+      ["x-ms-if-tags", self.if_tags],
+      ["x-ms-lease-id", self.lease]
+    ]
+    for w in words {
+      if w[1] != "" {
+        r = r.header(w[0], w[1])
+      }
+    }
+    r
+  }
+}
+
+private fn date(t: time.Time?) -> String {
+  match t {
+    some(t) -> dates.header(t)
+    none -> ""
+  }
+}

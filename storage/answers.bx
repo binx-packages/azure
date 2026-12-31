@@ -1,0 +1,64 @@
+/*
+  answers: reading what Azure Storage says, in XML and in headers.
+*/
+
+import calls.request.{Request}
+import core.dates
+import core.problems
+import http
+import time
+import xml
+
+// The answer's XML, whose first element has to be this one.
+fn read(service: String, r: http.Response, root: String) -> xml.Element! {
+  let options = xml.Options(max_depth: 20, max_size: 67_108_864, max_token_size: 1_048_576)
+  let doc = xml.parse_bytes(r.body.to_bytes(), options) catch e {
+    return Failed("azure: {service}: the answer isn't the XML that was expected: {problems.cut(e.message)}")
+  }
+  if doc.root.name.local != root {
+    return Failed("azure: {service}: the answer has {problems.cut(doc.root.name.local)} instead of {root}")
+  }
+  doc.root
+}
+
+fn header(r: http.Response, name: String) -> String {
+  r.header_of(name) ?? ""
+}
+
+fn number(text: String) -> Int {
+  text.to_int() ?? 0
+}
+
+fn is_true(text: String) -> Bool {
+  text.lower() == "true"
+}
+
+fn date(r: http.Response, name: String) -> time.Time? {
+  dates.read(header(r, name))
+}
+
+// What came back when something was changed.
+type Changed {
+  etag: String = ""
+  modified: time.Time? = none
+
+  // The blob's version, when the account keeps versions.
+  version: String = ""
+}
+
+fn changed(r: http.Response) -> Changed {
+  Changed(header(r, "etag"), date(r, "last-modified"), header(r, "x-ms-version-id"))
+}
+
+// A request with a body of XML.
+fn with_xml(r: Request, body: String) -> Request {
+  r.text(body, "application/xml")
+}
+
+fn with_headers(request: Request, headers: Map[String, String]) -> Request {
+  var r = request
+  for name in headers.keys() {
+    r = r.header(name, headers[name] ?? "")
+  }
+  r
+}

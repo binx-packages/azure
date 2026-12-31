@@ -1,0 +1,71 @@
+/*
+  choices: the choices of blobs that are known.
+*/
+
+enum BlobKind {
+  // Made of blocks: files.
+  BlockBlob = "BlockBlob"
+
+  // Only grows at its end: logs.
+  AppendBlob = "AppendBlob"
+
+  // Written anywhere, 512 bytes at a time: disks.
+  PageBlob = "PageBlob"
+}
+
+// How often it's read, which decides what it costs.
+enum Tier {
+  Hot = "Hot"
+  Cool = "Cool"
+  Cold = "Cold"
+
+  // Has to be brought back before it can be read, which takes hours: `set_tier(Hot)`.
+  Archive = "Archive"
+
+  // For the disks of premium accounts.
+  P4 = "P4"
+  P6 = "P6"
+  P10 = "P10"
+  P15 = "P15"
+  P20 = "P20"
+  P30 = "P30"
+  P40 = "P40"
+  P50 = "P50"
+  P60 = "P60"
+  P70 = "P70"
+  P80 = "P80"
+}
+
+// How soon something comes back from the archive.
+enum Hurry {
+  // Within 15 hours.
+  Standard = "Standard"
+
+  // Often within one, and dearer.
+  High = "High"
+}
+
+// What everybody may read, without credentials.
+enum PublicAccess {
+  Private = ""
+
+  // The blobs, by their address.
+  PublicBlobs = "blob"
+
+  // Their list too.
+  PublicContainer = "container"
+}
+
+// What a list has beside names and properties.
+enum Extra {
+  WithMetadata = "metadata"
+  WithTags = "tags"
+  WithSnapshots = "snapshots"
+  WithVersions = "versions"
+  WithDeleted = "deleted"
+  WithDeletedVersions = "deletedwithversions"
+  WithCopies = "copy"
+  WithUnfinished = "uncommittedblobs"
+  WithRetention = "immutabilitypolicy"
+  WithLegalHolds = "legalhold"
+}
