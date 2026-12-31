@@ -49,13 +49,9 @@ fn to_xml(all: List[Policy], order: String) -> String! {
 }
 
 fn read(root: xml.Element) -> List[Policy] {
-  root.children_named("SignedIdentifier").map(
-    fn(e) => Policy(
-      e.value("Id") ?? "",
-      [],
-      dates.read(e.value("AccessPolicy/Start") ?? ""),
-      dates.read(e.value("AccessPolicy/Expiry") ?? ""),
-      e.value("AccessPolicy/Permission") ?? ""
-    )
-  )
+  root.children_named("SignedIdentifier").map(fn(e) {
+    let starts = dates.read(e.value("AccessPolicy/Start") ?? "")
+    let ends = dates.read(e.value("AccessPolicy/Expiry") ?? "")
+    Policy(e.value("Id") ?? "", [], starts, ends, e.value("AccessPolicy/Permission") ?? "")
+  })
 }

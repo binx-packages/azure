@@ -183,14 +183,7 @@ type Upload {
   private fn read_from(self, from: content.Reader) -> Changed! {
     var reader = from
     let total = reader.total
-    var size = self.block
-    let least = ((total ?? 0) + MOST_BLOCKS - 1) / MOST_BLOCKS
-    if size < least {
-      size = least
-    }
-    if size > LARGEST_BLOCK {
-      return Invalid("azure: {self.blob.name} is larger than a blob can be")
-    }
+    let size = size_for(self.blob.name, self.block, total ?? 0)
 
     // One request, when it fits.
     let first = reader.next(size)
@@ -244,7 +237,7 @@ type Upload {
         }
         continue
       }
-      match results.receive() ?? block_lost(self.blob.name) {
+      match results.receive() ?? Unavailable("azure: {self.blob.name}: the process of a block stopped") {
         ok(n) -> {
           done += n
           self.say(done, reader.total)
@@ -294,12 +287,17 @@ type Upload {
   }
 }
 
-fn of(blob: Blob) -> Upload {
-  Upload(blob)
+// Blocks of this size, or larger ones when there would be too many.
+fn size_for(name: String, wanted: Int, total: Int) -> Int! {
+  let least = (total + MOST_BLOCKS - 1) / MOST_BLOCKS
+  if least > LARGEST_BLOCK {
+    return Invalid("azure: {name} is larger than a blob can be")
+  }
+  wanted < least ? least : wanted
 }
 
-private fn block_lost(name: String) -> Int! {
-  Unavailable("azure: {name}: the process of a block stopped")
+fn of(blob: Blob) -> Upload {
+  Upload(blob)
 }
 
 private fn send_block(u: Upload, id: String, data: Bytes, results: Channel[Int!]) {

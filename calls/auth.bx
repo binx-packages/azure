@@ -6,6 +6,7 @@
 import core.dates
 import storage.key.{Going, StorageKey}
 import time
+import url
 
 private type Hidden {
   #[Sensitive]
@@ -43,6 +44,9 @@ fn secrets_of(how: How) -> List[String] {
   for pair in whole.split("&") {
     if pair.starts_with("sig=") {
       out.push(pair.slice(4, pair.len()))
+
+      // As the server reads it.
+      out.push(url.decode(pair.slice(4, pair.len())))
     }
   }
   out

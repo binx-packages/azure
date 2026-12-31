@@ -135,6 +135,8 @@ fn test_signed_addresses_of_others() -> ! {
   let said = pretend.failure(b.properties())
   pretend.assert_has(said, "Unauthorized: ")
   pretend.assert_lacks(said, "a%2Bb")
+  http.fake_with(fn(_s) => http.text("<Error><Code>AuthenticationFailed</Code><Message>no a+b= here</Message></Error>").status(403))
+  pretend.assert_has(pretend.failure(b.properties()), "no [hidden] here")
 
   for bad in ["", "menus/a", "http://montrealshop.blob.core.windows.net/menus/a", "https://montrealshop.blob.core.windows.net", "https://montrealshop.blob.core.windows.net/menus", "https://montrealshop.blob.core.windows.net/menus/", "https://montrealshop.blob.core.windows.net/menus/%2E%2E/orders/x"] {
     pretend.assert_has(pretend.failure(azure.blob_at(bad, pretend.quick())), "Invalid: azure: ")

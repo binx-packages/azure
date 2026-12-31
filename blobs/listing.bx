@@ -144,10 +144,8 @@ type Listing {
       none -> return none
     }
     let blobs = root.child("Blobs") ?? xml.element("Blobs")
-    Page(
-      blobs.children_named("Blob").map(found),
-      blobs.children_named("BlobPrefix").map(fn(e) => name_in(e))
-    )
+    let folders = blobs.children_named("BlobPrefix").map(fn(e) => name_in(e))
+    Page(blobs.children_named("Blob").map(found), folders)
   }
 
   // At most this many blobs, in one list.
@@ -170,8 +168,9 @@ fn of(c: Container) -> Listing {
 }
 
 private fn found(e: xml.Element) -> Found {
+  let name = name_in(e)
   Found(
-    name_in(e),
+    name,
     e.value("Snapshot") ?? "",
     answers.is_true(e.value("Deleted") ?? ""),
     properties.in_list(e),
@@ -263,19 +262,22 @@ type Containers {
       some(r) -> r
       none -> return none
     }
-    (root.child("Containers") ?? xml.element("Containers")).children_named("Container").map(
-      fn(e) => FoundContainer(
-        e.value("Name") ?? "",
-        e.value("Properties/Etag") ?? "",
-        dates.read(e.value("Properties/Last-Modified") ?? ""),
-        PublicAccess.from(e.value("Properties/PublicAccess") ?? "") catch _ { choices.Private },
-        LeaseState.from(e.value("Properties/LeaseState") ?? "") catch _ { lease.Available },
-        details.metadata_in(e.child("Metadata")),
-        answers.is_true(e.value("Deleted") ?? ""),
-        e.value("Version") ?? ""
-      )
-    )
+    (root.child("Containers") ?? xml.element("Containers")).children_named("Container").map(found_container)
   }
+}
+
+private fn found_container(e: xml.Element) -> FoundContainer {
+  let v = fn(name: String) => e.value(name) ?? ""
+  FoundContainer(
+    v("Name"),
+    v("Properties/Etag"),
+    dates.read(v("Properties/Last-Modified")),
+    PublicAccess.from(v("Properties/PublicAccess")) catch _ { choices.Private },
+    LeaseState.from(v("Properties/LeaseState")) catch _ { lease.Available },
+    details.metadata_in(e.child("Metadata")),
+    answers.is_true(v("Deleted")),
+    v("Version")
+  )
 }
 
 fn containers(s: Service) -> Containers {
@@ -322,9 +324,10 @@ type Tagged {
       some(r) -> r
       none -> return none
     }
-    (root.child("Blobs") ?? xml.element("Blobs")).children_named("Blob").map(
-      fn(e) => FoundByTags(e.value("ContainerName") ?? "", name_in(e), details.tags_in(e.child("Tags")))
-    )
+    (root.child("Blobs") ?? xml.element("Blobs")).children_named("Blob").map(fn(e) {
+      let tags = details.tags_in(e.child("Tags"))
+      FoundByTags(e.value("ContainerName") ?? "", name_in(e), tags)
+    })
   }
 }
 

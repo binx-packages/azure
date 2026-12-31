@@ -110,8 +110,10 @@ type QueueList {
       some(r) -> r
       none -> return none
     }
-    (root.child("Queues") ?? xml.element("Queues")).children_named("Queue").map(
-      fn(e) => FoundQueue(e.value("Name") ?? "", details.metadata_in(e.child("Metadata")))
-    )
+    let queues = (root.child("Queues") ?? xml.element("Queues")).children_named("Queue")
+    queues.map(fn(e) {
+      let metadata = details.metadata_in(e.child("Metadata"))
+      FoundQueue(e.value("Name") ?? "", metadata)
+    })
   }
 }

@@ -6,7 +6,6 @@ import core.problems
 import fs
 
 enum Content {
-  Nothing
   Memory(data: Bytes)
   FromPath(path: String)
   Pieces(next: fn() -> Bytes?!)
@@ -87,7 +86,6 @@ type Reader {
 
 fn open(content: Content) -> Reader! {
   match content {
-    Nothing -> Invalid("azure: an upload needs something to send: data, file or pieces")
     Memory(data) -> Reader(OpenMemory(data), data.len())
     Pieces(next) -> Reader(OpenPieces(next))
     FromPath(path) -> {

@@ -3,6 +3,7 @@
 
 import azure
 import base64
+import blobs.upload
 import crypto
 import fs
 import http
@@ -129,6 +130,28 @@ fn test_uploads_that_fail() -> ! {
   pretend.assert_has(pretend.failure(c.upload().send_file(home)), "isn't a file")
   pretend.assert_has(pretend.failure(c.upload().commit("a ".repeat(50_001).trim().split(" "))), "Invalid: azure: a blob has at most 50000 blocks")
   assert_eq(c.exists()?, false)
+}
+
+fn test_how_large_the_blocks_are() -> ! {
+  let _ = pretend.clean()
+  assert_eq(upload.size_for("x", 8_388_608, 1_000)?, 8_388_608)
+  assert_eq(upload.size_for("x", 8_388_608, 1_000_000_000_000)?, 20_000_000)
+  pretend.assert_has(pretend.failure(upload.size_for("x", 1, 209_715_200_000_001)), "Invalid: azure: x is larger than a blob can be")
+
+  // A stream says no size: its blocks grow, and end when there are too many.
+  let largest = shared.number(0)
+  let count = shared.number(0)
+  http.fake_with(fn(q) {
+    if q.data.len() > largest.get() {
+      largest.set(q.data.len())
+    }
+    count.add(1)
+    http.text("").status(201)
+  })
+  let b = menus()?.blob("stream")
+  let piece = some_bytes(4_096)
+  pretend.assert_has(pretend.failure(b.upload().without_checksum().block_size(1).send_pieces(fn() => piece)), "Invalid: azure: stream is larger than a blob can be")
+  assert_eq([largest.get(), count.get()], [16, 50_000])
 }
 
 fn broken_pieces(count: shared.Number) -> Bytes?! {

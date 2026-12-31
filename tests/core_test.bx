@@ -216,6 +216,9 @@ fn test_how_long_to_wait() {
 }
 
 fn test_work_that_failed() {
+  let deep = problems.of_work("arm", jsonvalue.parse('{"code":"Quota","message":"no","target":"cores","innererror":{"code":"TooMany"}}') ?? jsonvalue.empty_object(), "Failed", "/op/1")
+  assert_eq(deep.fields["target"] ?? "", "cores")
+
   let e = problems.of_work("arm", jsonvalue.parse('{"code":"Quota","message":"too many"}') ?? jsonvalue.empty_object(), "Failed", "/op/1")
   assert_eq(e.message, "azure: arm: the work failed: too many [Quota]")
   assert_eq([e.fields["state"] ?? "", e.fields["operation"] ?? ""], ["Failed", "/op/1"])

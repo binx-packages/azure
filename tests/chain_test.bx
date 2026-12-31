@@ -249,6 +249,9 @@ fn test_tools_that_dont_work() -> ! {
   install(home, "az", "echo 'AADSTS50173: The provided grant has expired' >&2; exit 1")
   pretend.assert_has(tool(azure.AzureCli, c), "Unauthorized: azure: sign in first: az login")
 
+  install(home, "pwsh", "echo 'AADSTS50173: The provided grant has expired' >&2; exit 1")
+  pretend.assert_has(tool(azure.AzurePowerShell, c), "sign in first: Connect-AzAccount")
+
   // An old one, which says the end in a time without a zone.
   install(home, "az", says(home, '{"accessToken":"old","expiresOn":"2026-01-01 10:00:00.000000"}'))
   assert_eq(tool(azure.AzureCli, c), "old")

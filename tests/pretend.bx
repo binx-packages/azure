@@ -89,16 +89,17 @@ fn certificate() -> String! {
 */
 fn serve(answer: fn(http.Request) -> http.Response) -> String {
   let first = os.pid() % 500
-  for i in 0..500 {
+  var i = 0
+  while true {
+    assert(i < 500, "one of the ports from 26000 to 26499 is free")
     match net.listen_on("127.0.0.1", 26_000 + (first + i) % 500) {
       ok(l) -> {
         spawn http.serve_on(l, 0, answer, http.Immediate, http.start_plain)
         return "http://127.0.0.1:{l.port}"
       }
-      err(_) -> {}
+      err(_) -> i += 1
     }
   }
-  panic("no free port from 26000 to 26499")
 }
 
 // The value of a header that was sent, "" when it wasn't.

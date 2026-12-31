@@ -345,6 +345,14 @@ fn test_a_refresh_token() -> ! {
   assert_eq(kept.receive(), none)
   s.close()
 
+  // An answer without a new one: the old one stays.
+  http.fake_with(fn(_s) => http.text('{"access_token":"x"}'))
+  let same = azure.session_with_refresh_token(mine, "older", pretend.quick())
+  let _ = same.token(azure.KeyVault)
+  let _ = same.token(azure.StorageData)
+  assert_eq(http.sent().map(fn(q) => field(q, "refresh_token")), ["older", "older"])
+  same.close()
+
   // One that ended says that the person has to sign in again.
   http.fake_with(refused('{"error":"invalid_grant","error_description":"AADSTS700082: The refresh token has expired"}', 400))
   let old = azure.session_with_refresh_token(mine, "older", pretend.quick())

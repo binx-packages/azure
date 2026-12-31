@@ -1,0 +1,141 @@
+// What's left: files that aren't, uploads from elsewhere, and types as they are when
+// nothing is said.
+
+import azure
+import blobs.batch
+import calls.service
+import core.{dates, files, kinds, problems}
+import credentials.{simple, tools}
+import fs
+import http
+import shared
+import storage.connection
+import tests.{pretend, store}
+import time
+import tokens.source
+import tokens.token
+
+fn test_files() -> ! {
+  let home = pretend.clean()
+  fs.write_bytes("{home}/bytes", Bytes.from_list([255, 254]) ?? "".to_bytes())
+  fs.write("{home}/closed", "x")
+  fs.set_permissions("{home}/closed", "000")
+  fs.write("{home}/long", "abcdef")
+  let read = fn(name: String) => pretend.failure(files.read_limited("{home}/{name}", "the key", 5))
+  assert_eq(read("nothing").starts_with("NotFound: azure: the key"), true)
+  assert_eq(read("").starts_with("Invalid: azure: the key"), true)
+  assert_eq(read("closed").starts_with("Forbidden: azure: the key"), true)
+  assert_eq(read("long").ends_with("is larger than 5 bytes"), true)
+  assert_eq(read("bytes").ends_with("isn't text"), true)
+
+  // Something that never ends isn't read.
+  assert_eq(pretend.failure(files.read_limited("/dev/zero", "the key", 5)), "Invalid: azure: the key /dev/zero isn't a file")
+}
+
+fn cut_short(path: String, n: Int) {
+  if n == 2 {
+    fs.write(path, "short") catch _ {}
+  }
+}
+
+fn test_a_file_that_shrinks() -> ! {
+  let home = pretend.clean()
+  let s = store.new()
+  let count = shared.number(0)
+  http.fake_with(fn(q) {
+    cut_short("{home}/file", count.add(1))
+    s.answer(q)
+  })
+  fs.write("{home}/file", "a".repeat(1_000_000))
+  let b = azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())?.blobs().container("menus")?.blob("a")
+  pretend.assert_has(pretend.failure(b.upload().block_size(10_000).at_once(1).send_file("{home}/file")), "Conflict: azure: the file")
+  assert_eq(b.exists()?, false)
+}
+
+fn test_other_uploads() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("").status(201))
+  let b = azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())?.blobs().container("menus")?.blob("a")
+  let t = time.parse("2015-06-26T23:39:12Z")
+  let _ = b.upload().content(azure.Content("a/b", language: "fr-CA")).keep_until(t, true).if_new().send_address("https://other.example/x?sig=hush")
+  let q = http.sent()[0]
+  let h = fn(name: String) => pretend.header(q, name)
+  assert_eq([h("x-ms-blob-content-type"), h("x-ms-blob-content-language"), h("if-none-match"), h("x-ms-copy-source"), h("x-ms-blob-type")], ["a/b", "fr-CA", "*", "https://other.example/x?sig=hush", "BlockBlob"])
+  assert_eq([h("x-ms-immutability-policy-until-date"), h("x-ms-immutability-policy-mode")], ["Fri, 26 Jun 2015 23:39:12 GMT", "locked"])
+  let _ = b.upload().keep_until(t, false).send("x".to_bytes())
+  assert_eq(pretend.header(http.sent()[1], "x-ms-immutability-policy-mode"), "unlocked")
+  for part in [[-1, 5], [0, 0], [5, -1]] {
+    pretend.assert_has(pretend.failure_of(b.blocks().stage_address("a", "https://other.example/x", part[0], part[1])), "Invalid: azure: a part begins at byte 0 or later")
+  }
+}
+
+// The checks of the pretend store itself: without them, the tests of uploads say little.
+fn test_the_pretend_store() -> ! {
+  let _ = pretend.clean()
+  let s = store.new()
+  let put = fn(url: String, body: String, headers: Map[String, String]) -> Int {
+    match s.answer(http.Sent("PUT", "https://x.example{url}", headers, body, body.to_bytes())) {
+      ok(r) -> r.code
+      err(_) -> 0
+    }
+  }
+  assert_eq(put("/a/b", "x", {"content-md5": "wrong"}), 400)
+  assert_eq(put("/a/b?comp=blocklist", "<BlockList><Latest>YQ==</Latest></BlockList>", {}), 400)
+  assert_eq(put("/a/b", "x", {}), 201)
+}
+
+fn test_a_batch_with_a_token() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("").status(202).with_header("Content-Type", "multipart/mixed; boundary=b"))
+  let blobs = azure.session_with_token("the-token", pretend.quick())?.storage("montrealshop")?.blobs()
+  let _ = blobs.delete_all([blobs.container("menus")?.blob("a")?.if_match("x\r\nEvil: 1")])
+  let body = http.sent()[0].body
+  pretend.assert_has(body, "authorization: Bearer the-token\r\n")
+
+  // Nothing in a condition makes another header.
+  pretend.assert_lacks(body, "\nEvil")
+  let signed = azure.container_at("https://montrealshop.blob.core.windows.net/menus?sv=1&sig=x", pretend.quick())
+  let _ = signed.store().delete_all([signed.blob("a")?])
+  pretend.assert_has(http.sent()[1].body, "DELETE /menus/a?sv=1&sig=x HTTP/1.1\r\n")
+}
+
+fn test_long_letters() {
+  let text = "a" + "é".repeat(5_000)
+  assert_eq(problems.cut(text).ends_with("é..."), true)
+  match dates.from_seconds(none) {
+    some(_) -> panic("no time")
+    none -> {}
+  }
+}
+
+fn test_a_way_to_sign_in_that_isnt_there() -> ! {
+  let _ = pretend.clean()
+  pretend.assert_has(pretend.failure(simple.Nobody().token(source.Want("x", settings: pretend.quick()))), "Unauthorized: azure: this session has no credentials")
+  let c = connection.read("BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1")
+  assert_eq(c.account, "devstoreaccount1")
+}
+
+// Types of yours can begin with nothing said.
+fn test_what_nothing_said_is() -> ! {
+  let p = azure.Properties()
+  assert_eq([p.size, p.tag_count, p.blocks, p.sequence, p.copy.done, p.copy.total], [0, 0, 0, 0, 0, 0])
+  assert_eq([p.etag, p.kind.text(), p.lease.text(), p.copy.state, p.content.type], ["", "BlockBlob", "available", "", ""])
+  assert_eq(azure.ContainerProperties().public_access.text(), "")
+  assert_eq(azure.Changed().etag, "")
+  assert_eq(azure.Range(0, 511).cleared, false)
+  let s = azure.Secret("database", "")
+  assert_eq([s.value.reveal(), "{s.about.enabled}", "{s.recovery_days}"], ["", "true", "0"])
+  assert_eq(azure.Cors(["*"], ["GET"]).max_age_seconds, 0)
+  assert_eq([azure.WebSite().on, azure.Logging().reads], [true, false])
+  assert_eq(token.Answer().access_token, "")
+  assert_eq(azure.Endpoints("https://login.example").vault, "")
+  match batch.Outcome("a").failure {
+    some(_) -> panic("nothing failed")
+    none -> {}
+  }
+  assert_eq(connection.Connection().account, "")
+  assert_eq(tools.Tool(kinds.AzurePowerShell).tenant, "")
+  let session = azure.session_with_token("x", pretend.quick())
+  let bare = service.Service(session, "a.example", "https://a.example", session.service(azure.ResourceManager)?.how)
+  assert_eq([bare.audience, "{bare.servers.len()}"], ["", "0"])
+}
