@@ -1,0 +1,131 @@
+/*
+  store: a pretend storage account that keeps blobs, for uploads and downloads. It checks
+  what Azure checks: checksums, blocks, ranges and conditions.
+*/
+
+import base64
+import crypto
+import http
+import shared
+import tests.pretend
+import url
+import xml
+
+type Kept {
+  data: Bytes
+  etag: String
+  type: String
+}
+
+type Store {
+  blobs: shared.Table[String, Kept]
+  blocks: shared.Table[String, Bytes]
+  asked: shared.Number
+
+  // How many blocks and pieces were on their way at once, at most.
+  now: shared.Number
+  most: shared.Number
+
+  fn put(self, name: String, data: Bytes, type_: String) -> http.Response {
+    let etag = "\"{self.asked.get()}-{crypto.sha256(data).hex().slice(0, 8)}\""
+    self.blobs.put(name, Kept(data, etag, type_))
+    http.text("").status(201).with_header("ETag", etag).with_header("Last-Modified", "Fri, 26 Jun 2015 23:39:12 GMT")
+  }
+
+  fn answer(self, s: http.Sent) -> http.Response! {
+    let n = self.now.add(1)
+    if n > self.most.get() {
+      self.most.set(n)
+    }
+    self.asked.add(1)
+    let out = self.of(s)
+    self.now.add(-1)
+    out
+  }
+
+  private fn of(self, s: http.Sent) -> http.Response! {
+    let place = s.url.slice((s.url.find("/", 8) ?? 0), s.url.len()).split("?")
+    let name = url.decode(place[0])
+    let pairs = url.pairs_in(place.len() > 1 ? place[1] : "")
+    let param = fn(wanted: String) -> String {
+      for p in pairs {
+        if p.name == wanted {
+          return p.value
+        }
+      }
+      ""
+    }
+
+    if s.method == "PUT" {
+      let sum = pretend.header(s, "content-md5")
+      if sum != "" and sum != base64.encode(crypto.md5(s.data)) {
+        return failed(400, "Md5Mismatch")
+      }
+      match param("comp") {
+        "block" -> {
+          self.blocks.put("{name} {param("blockid")}", s.data)
+          return http.text("").status(201)
+        }
+        "blocklist" -> {
+          let root = xml.parse(s.body)?.root
+          var all: List[Byte] = []
+          for one in root.children_named("Latest") {
+            match self.blocks.get("{name} {one.text()}") {
+              some(b) -> all.append(b.to_list())
+              none -> return failed(400, "InvalidBlockList")
+            }
+          }
+          return self.put(name, all.to_bytes(), pretend.header(s, "x-ms-blob-content-type"))
+        }
+        _ -> {}
+      }
+      match self.blobs.get(name) {
+        some(_) -> {
+          if pretend.header(s, "if-none-match") == "*" {
+            return failed(409, "BlobAlreadyExists")
+          }
+        }
+        none -> {}
+      }
+      return self.put(name, s.data, pretend.header(s, "x-ms-blob-content-type"))
+    }
+
+    let kept = match self.blobs.get(name) {
+      some(k) -> k
+      none -> return failed(404, "BlobNotFound")
+    }
+    let match_ = pretend.header(s, "if-match")
+    if match_ != "" and match_ != kept.etag {
+      return failed(412, "ConditionNotMet")
+    }
+    let range = pretend.header(s, "x-ms-range")
+    let size = kept.data.len()
+    if s.method == "HEAD" or range == "" {
+      return http.bytes(s.method == "HEAD" ? "".to_bytes() : kept.data, kept.type).with_header("ETag", kept.etag).with_header("Content-Length", "{size}")
+    }
+    let ends = range.replace("bytes=", "").split("-")
+    let first = ends[0].to_int() ?? 0
+    var last = ends[1].to_int() ?? 0
+    if first >= size {
+      return failed(416, "InvalidRange")
+    }
+    last = last >= size ? size - 1 : last
+    let part = kept.data.slice(first, last + 1)
+    (
+      http
+      .bytes(part, kept.type)
+      .status(206)
+      .with_header("ETag", kept.etag)
+      .with_header("Content-Range", "bytes {first}-{last}/{size}")
+      .with_header("Content-MD5", base64.encode(crypto.md5(part)))
+    )
+  }
+}
+
+fn new() -> Store {
+  Store(shared.table(), shared.table(), shared.number(0), shared.number(0), shared.number(0))
+}
+
+fn failed(status: Int, code: String) -> http.Response {
+  http.text("<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>no</Message></Error>").status(status).with_header("x-ms-error-code", code)
+}

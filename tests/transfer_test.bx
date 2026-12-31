@@ -1,0 +1,283 @@
+// Uploads and downloads of any size: whole, in blocks, in pieces, and what happens when
+// something goes wrong on the way.
+
+import azure
+import base64
+import crypto
+import fs
+import http
+import shared
+import tests.{pretend, store}
+
+fn menus() -> azure.Container! {
+  azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())?.blobs().container("menus")
+}
+
+fn some_bytes(n: Int) -> Bytes {
+  crypto.random_bytes(n)
+}
+
+fn is_same(a: Bytes, b: Bytes) -> Bool {
+  crypto.sha256(a) == crypto.sha256(b)
+}
+
+fn test_a_small_blob() -> ! {
+  let _ = pretend.clean()
+  let s = store.new()
+  http.fake_with(fn(q) => s.answer(q))
+  let b = menus()?.blob("2026/carte été.txt")
+  let done = b.upload().content_type("text/plain").metadata({"City": "Laval"}).tags({"city": "Laval QC"}).tier(azure.Cool).send_text("bonjour")
+  assert(done.etag != "", "it has an etag")
+  let q = http.sent()[0]
+  assert_eq([q.method, q.url, q.body], ["PUT", "https://montrealshop.blob.core.windows.net/menus/2026/carte%20%C3%A9t%C3%A9.txt", "bonjour"])
+  let h = fn(name: String) => pretend.header(q, name)
+  assert_eq([h("x-ms-blob-type"), h("x-ms-blob-content-type"), h("x-ms-meta-city"), h("x-ms-tags"), h("x-ms-access-tier")], ["BlockBlob", "text/plain", "Laval", "city=Laval%20QC", "Cool"])
+  assert_eq([h("x-ms-version"), h("content-md5")], ["2025-11-05", base64.encode(crypto.md5("bonjour".to_bytes()))])
+  assert_eq(h("authorization").starts_with("SharedKey montrealshop:"), true)
+
+  assert_eq(b.text()?, "bonjour")
+  assert_eq(b.bytes()?.len(), 7)
+  let r = http.sent()[1]
+  assert_eq([r.method, pretend.header(r, "x-ms-range"), pretend.header(r, "accept-encoding")], ["GET", "bytes=0-4194303", "identity"])
+  assert_eq(pretend.header(r, "x-ms-range-get-content-md5"), "true")
+
+  // `if_new` doesn't replace it.
+  pretend.assert_has(pretend.failure(b.if_new().put("x".to_bytes())), "Conflict: azure: montrealshop.blob.core.windows.net: no [BlobAlreadyExists]")
+  let _ = b.put_text("été")
+  assert_eq(b.text()?, "été")
+  let _ = b.put(Bytes.from_list([255, 254]) ?? "".to_bytes())
+  pretend.assert_has(pretend.failure(b.text()), "Invalid: azure: 2026/carte été.txt isn't UTF-8 text")
+}
+
+fn test_an_empty_blob() -> ! {
+  let home = pretend.clean()
+  let s = store.new()
+  http.fake_with(fn(q) => s.answer(q))
+  let b = menus()?.blob("empty")
+  let _ = b.upload().send("".to_bytes())
+  assert_eq(b.bytes()?.len(), 0)
+  assert_eq(b.save("{home}/empty")?.size, 0)
+  assert_eq(fs.size("{home}/empty")?, 0)
+  let said: Channel[String] = channel()
+  let _ = b.download().range(0, 0).progress(fn(done, all) { said.send("{done} of {all}") }).bytes()
+  assert_eq(said.receive(), "0 of 0")
+}
+
+fn test_blocks() -> ! {
+  let home = pretend.clean()
+  let s = store.new()
+  http.fake_with(fn(q) => s.answer(q))
+  let data = some_bytes(100_007)
+  fs.write_bytes("{home}/file", data)
+  let b = menus()?.blob("big")
+  let said: Channel[Int] = channel()
+  let _ = b.upload().block_size(10_000).at_once(3).content_type("application/pdf").progress(fn(done, all) {
+    assert_eq(all, 100_007)
+    said.send(done)
+  }).send_file("{home}/file")
+  assert_eq(is_same(b.bytes()?, data), true)
+
+  // 11 blocks, whose names have the same length, then the list, which has the rest.
+  let all = http.sent()
+  let blocks = all.filter(fn(q) => q.url.contains("comp=block&"))
+  assert_eq(blocks.len(), 11)
+  assert_eq(blocks.filter(fn(q) => q.url.len() == blocks[0].url.len()).len(), 11)
+  let list = all.filter(fn(q) => q.url.contains("comp=blocklist"))[0]
+  assert_eq(pretend.header(list, "x-ms-blob-content-type"), "application/pdf")
+  assert_eq(list.body.starts_with("<?xml"), true)
+  assert(s.most.get() <= 4, "no more at once than was said")
+  said.close()
+  var last = 0
+  for n in said {
+    assert(n > last, "it only grows")
+    last = n
+  }
+  assert_eq(last, 100_007)
+
+  // Pieces that come from a function, of any size. What fits exactly is one request.
+  let count = shared.number(0)
+  let _ = b.upload().block_size(1_000).send_pieces(fn() => next_piece(count, data))
+  assert_eq(is_same(b.bytes()?, data), true)
+  let before = http.sent().len()
+  let _ = b.upload().block_size(1_000).without_checksum().send(some_bytes(1_000))
+  assert_eq(http.sent().len(), before + 1)
+  assert_eq(pretend.header(http.sent()[before], "content-md5"), "")
+}
+
+fn next_piece(count: shared.Number, data: Bytes) -> Bytes?! {
+  let at = (count.add(1) - 1) * 700
+  if at >= data.len() {
+    return none
+  }
+  data.slice(at, at + 700 < data.len() ? at + 700 : data.len())
+}
+
+fn test_uploads_that_fail() -> ! {
+  let home = pretend.clean()
+  let s = store.new()
+  http.fake_with(fn(q) => q.url.contains("comp=block&") ? store.failed(403, "AuthorizationPermissionMismatch") : s.answer(q))
+  let b = menus()?.blob("big")
+  pretend.assert_has(pretend.failure(b.upload().block_size(10).at_once(2).send(some_bytes(100))), "Forbidden: ")
+  assert_eq(http.sent().filter(fn(q) => q.url.contains("blocklist")).len(), 0)
+  assert(http.sent().len() < 6, "it stops soon")
+
+  http.fake_with(fn(q) => s.answer(q))
+  let c = menus()?.blob("big")
+  let count = shared.number(0)
+  pretend.assert_has(pretend.failure(c.upload().block_size(10).send_pieces(fn() => broken_pieces(count))), "Failed: the tap is closed")
+  pretend.assert_has(pretend.failure(c.upload().send_file("{home}/nothing")), "NotFound: azure: the file")
+  pretend.assert_has(pretend.failure(c.upload().send_file(home)), "isn't a file")
+  pretend.assert_has(pretend.failure(c.upload().commit("a ".repeat(50_001).trim().split(" "))), "Invalid: azure: a blob has at most 50000 blocks")
+  assert_eq(c.exists()?, false)
+}
+
+fn broken_pieces(count: shared.Number) -> Bytes?! {
+  if count.add(1) > 3 {
+    return error("the tap is closed")
+  }
+  "ten bytes.".to_bytes()
+}
+
+// A block whose answer was lost goes again; one that Azure got in another state too.
+fn test_blocks_go_again() -> ! {
+  let _ = pretend.clean()
+  let s = store.new()
+  let count = shared.number(0)
+  http.fake_with(fn(q) {
+    let n = count.add(1)
+    let r = s.answer(q)
+    n % 3 == 0 ? http.text("").status(503) : r
+  })
+  let data = some_bytes(5_000)
+  let b = menus()?.blob("big")
+  let _ = b.upload().block_size(1_000).send(data)
+  assert_eq(is_same(b.download().piece_size(700).bytes()?, data), true)
+}
+
+fn test_pieces() -> ! {
+  let home = pretend.clean()
+  let s = store.new()
+  http.fake_with(fn(q) => s.answer(q))
+  let data = some_bytes(50_003)
+  let b = menus()?.blob("big")
+  let _ = b.put(data)
+  let said: Channel[String] = channel()
+  let p = b.download().piece_size(10_000).at_once(2).progress(fn(done, all) { said.send("{done}/{all}") }).save("{home}/copy")
+  assert_eq(p.size, 50_003)
+  assert_eq(is_same(fs.read_raw("{home}/copy")?, data), true)
+  assert_eq(fs.exists("{home}/copy.part"), false)
+  said.close()
+  var steps: List[String] = []
+  for one in said {
+    steps.push(one)
+  }
+  assert_eq(steps, ["10000/50003", "20000/50003", "30000/50003", "40000/50003", "50000/50003", "50003/50003"])
+
+  // All of the same version.
+  let asked = http.sent().slice(2, 7)
+  assert_eq(asked.filter(fn(q) => pretend.header(q, "if-match") == p.etag).len(), 5)
+
+  // Parts.
+  assert_eq(is_same(b.download().range(5, 10).bytes()?, data.slice(5, 15)), true)
+  assert_eq(is_same(b.download().piece_size(7).range(50_000, -1).bytes()?, data.slice(50_000, 50_003)), true)
+  assert_eq(is_same(b.download().piece_size(7).range(49_990, 100).bytes()?, data.slice(49_990, 50_003)), true)
+  pretend.assert_has(pretend.failure(b.download().range(60_000, 5).bytes()), "[InvalidRange]")
+  let _ = b.download().piece_size(5_000_000).bytes()
+  let all = http.sent()
+  assert_eq(pretend.header(all[all.len() - 1], "x-ms-range-get-content-md5"), "")
+}
+
+fn test_a_limit_in_memory() -> ! {
+  let home = pretend.clean()
+  let s = store.new()
+  http.fake_with(fn(q) => s.answer(q))
+  var c = pretend.quick()
+  c.max_answer = 1_000
+  let b = azure.storage_with_key("montrealshop", pretend.KEY, c)?.blobs().container("menus")?.blob("big")
+  let _ = b.put(some_bytes(1_001))
+  pretend.assert_has(pretend.failure(b.bytes()), "Invalid: azure: big has 1001 bytes, more than the 1000 that are kept in memory")
+  assert_eq(b.save("{home}/big")?.size, 1_001)
+}
+
+// Somebody changes the blob while it's read: a Conflict, and no file.
+fn test_a_blob_that_changes() -> ! {
+  let home = pretend.clean()
+  let s = store.new()
+  http.fake_with(fn(q) => s.answer(q))
+  let b = menus()?.blob("big")
+  let _ = b.put(some_bytes(100))
+  let got: azure.Properties! = b.download().piece_size(10).at_once(1).each_part(fn(_d) -> ! {
+    let _ = s.put("/menus/big", some_bytes(100), "")
+  })
+  pretend.assert_has(pretend.failure(got), "Conflict: ")
+  let again: azure.Properties! = b.download().piece_size(10).progress(fn(_a, _b) {
+    let _ = s.put("/menus/big", some_bytes(100), "")
+  }).save("{home}/x")
+  pretend.assert_has(pretend.failure(again), "Conflict: ")
+  assert_eq([fs.exists("{home}/x"), fs.exists("{home}/x.part")], [false, false])
+
+  // What the program's own function says ends it.
+  let _ = b.put(some_bytes(100))
+  let stopped: azure.Properties! = b.download().piece_size(10).each_part(fn(_d) -> ! {
+    return error("the disk is full")
+  })
+  assert_eq(pretend.failure(stopped), "Failed: the disk is full")
+  let half = shared.number(0)
+  let later: azure.Properties! = b.download().piece_size(10).each_part(fn(_d) -> ! {
+    if half.add(1) == 3 {
+      return error("the disk is full")
+    }
+  })
+  assert_eq(pretend.failure(later), "Failed: the disk is full")
+}
+
+// Bytes that changed on the way are asked for again, and never given.
+fn test_checksums() -> ! {
+  let _ = pretend.clean()
+  let s = store.new()
+  let count = shared.number(0)
+  http.fake_with(fn(q) {
+    let r = s.answer(q)
+    if q.method != "GET" or count.add(1) % 2 == 0 {
+      return r
+    }
+    http.bytes("X".repeat(r.body.len()).to_bytes(), "").status(206).with_header("Content-Range", r.header_of("content-range") ?? "").with_header("Content-MD5", r.header_of("content-md5") ?? "").with_header("ETag", r.header_of("etag") ?? "")
+  })
+  let data = some_bytes(95)
+  let b = menus()?.blob("big")
+  let _ = b.put(data)
+  assert_eq(is_same(b.download().piece_size(10).at_once(1).bytes()?, data), true)
+  assert_eq(count.get(), 20)
+}
+
+// A server that gives another part, or more than was asked for.
+fn test_parts_that_arent() -> ! {
+  let _ = pretend.clean()
+  let with = fn(status: Int, range: String, body: String) -> String {
+    http.fake_with(fn(_s) => http.text(body).status(status).with_header("Content-Range", range))
+    let b = menus() ?? panic("a good one")
+    pretend.failure((b.blob("x") ?? panic("a good one")).download().piece_size(10).bytes())
+  }
+  assert_eq(with(206, "bytes 0-2/3", "abc"), pretend.WORKED)
+  let wrong = "Failed: azure: x: this isn't the part that was asked for"
+  assert_eq(with(200, "", "abc"), wrong)
+  assert_eq(with(206, "bytes 5-7/8", "abc"), wrong)
+  assert_eq(with(206, "bytes 0-2/9", "abc"), wrong)
+  assert_eq(with(206, "pages 0-2/3", "abc"), wrong)
+  assert_eq(with(206, "bytes x", "abc"), wrong)
+
+  // The second piece isn't one.
+  http.fake_with(fn(_s) => http.text("abc").status(206).with_header("Content-Range", "bytes 0-2/6"))
+  let got: Bytes! = menus()?.blob("x")?.download().piece_size(3).bytes()
+  assert_eq(pretend.failure(got), wrong)
+}
+
+// The same over a real connection: a blob larger than one request may bring is refused by
+// the client itself.
+fn test_an_answer_without_end() -> ! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let address = pretend.serve(fn(_r) => http.text("a".repeat(50_000)).status(206).with_header("Content-Range", "bytes 0-9/10"))
+  let s = azure.connect("AccountName=montrealshop;AccountKey={pretend.KEY};BlobEndpoint={address}/montrealshop", pretend.quick())
+  pretend.assert_has(pretend.failure(s.blobs().container("menus")?.blob("x")?.download().piece_size(100).bytes()), "Invalid: azure: 127.0.0.1 gave no answer to use")
+}
