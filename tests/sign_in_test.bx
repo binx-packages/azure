@@ -1,0 +1,493 @@
+// Signing in to Microsoft Entra ID: as an application, for a person, and what happens
+// when it doesn't work.
+
+import azure
+import base64
+import credentials.person
+import crypto
+import env
+import fs
+import http
+import json
+import jwt
+import shared
+import tests.pretend
+import url
+import x509
+
+// What Entra answers, and the form that it got.
+fn entra(tokens: shared.Number) -> fn(http.Sent) -> http.Response! {
+  fn(_s) => pretend.token_answer("token-{tokens.add(1)}", 3600)
+}
+
+fn field(s: http.Sent, name: String) -> String {
+  for p in url.pairs_in(s.body) {
+    if p.name == name {
+      return p.value
+    }
+  }
+  ""
+}
+
+fn app() -> azure.App! {
+  azure.app_with_secret(pretend.TENANT, pretend.CLIENT, pretend.SECRET)
+}
+
+fn test_a_secret() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(entra(shared.number(0)))
+  let s = azure.session_as(app()?, pretend.quick())
+  let t = s.token(azure.ResourceManager)
+  assert_eq(t.text, "token-1")
+  assert((t.seconds_left() ?? 0) > 3_590, "it lives an hour")
+  assert_eq(t.expired(), false)
+  assert_eq(s.kind(), azure.Application)
+
+  let q = http.sent()[0]
+  assert_eq(q.method, "POST")
+  assert_eq(q.url, "https://login.microsoftonline.com/{pretend.TENANT}/oauth2/v2.0/token")
+  assert_eq(field(q, "grant_type"), "client_credentials")
+  assert_eq(field(q, "client_id"), pretend.CLIENT)
+  assert_eq(field(q, "client_secret"), pretend.SECRET)
+  assert_eq(field(q, "scope"), "https://management.azure.com/.default")
+
+  // It's kept: another question for the same thing asks nobody.
+  assert_eq(s.token(azure.ResourceManager)?.text, "token-1")
+  assert_eq(s.headers(azure.ResourceManager)?, {"authorization": "Bearer token-1"})
+  assert_eq(s.token(azure.KeyVault)?.text, "token-2")
+  assert_eq(field(http.sent()[1], "scope"), "https://vault.azure.net/.default")
+  assert_eq(s.token_for("api://orders/.default")?.text, "token-3")
+  pretend.assert_has(pretend.failure(s.token_for("")), "Invalid: azure: a token is for something")
+  s.close()
+  s.close()
+  pretend.assert_has(pretend.failure(s.token(azure.MicrosoftGraph)), "Unavailable: azure: this session was closed")
+}
+
+// Neither the secret nor the token shows in what's printed.
+fn test_secrets_dont_show() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(entra(shared.number(0)))
+  let a = app()
+  pretend.assert_lacks(json.encode(a.prove("https://login.example", false)?), pretend.SECRET)
+  let s = azure.session_as(a, pretend.quick())
+  pretend.assert_lacks(json.encode(s.token(azure.KeyVault)?), "token-1")
+  s.close()
+}
+
+fn test_the_clouds() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(entra(shared.number(0)))
+  var c = pretend.quick()
+  c.cloud = azure.UsGovernment
+  let s = azure.session_as(app()?, c)
+  let _ = s.token(azure.KeyVault)
+  assert_eq(http.sent()[0].url, "https://login.microsoftonline.us/{pretend.TENANT}/oauth2/v2.0/token")
+  assert_eq(field(http.sent()[0], "scope"), "https://vault.usgovcloudapi.net/.default")
+  s.close()
+
+  c.cloud = azure.ChinaCloud
+  let china = azure.session_as(app()?, c)
+  let _ = china.token(azure.KeyVault)
+  assert_eq(http.sent()[1].url, "https://login.chinacloudapi.cn/{pretend.TENANT}/oauth2/v2.0/token")
+  china.close()
+
+  // A cloud of your own.
+  c.own_cloud = azure.Endpoints("https://login.example.qc.ca/", "storage.example.qc.ca", "vault.example.qc.ca", "https://arm.example.qc.ca")
+  let own = azure.session_as(app()?, c)
+  let _ = own.token(azure.ResourceManager)
+  assert_eq(http.sent()[2].url, "https://login.example.qc.ca/{pretend.TENANT}/oauth2/v2.0/token")
+  assert_eq(field(http.sent()[2], "scope"), "https://arm.example.qc.ca/.default")
+  pretend.assert_has(pretend.failure(own.token(azure.MicrosoftGraph)), "Invalid: azure: this service isn't known in a cloud of your own")
+  own.close()
+}
+
+// AZURE_AUTHORITY_HOST moves the public cloud, but a secret goes nowhere without https.
+fn test_the_authority_of_the_environment() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(entra(shared.number(0)))
+  env.set("AZURE_AUTHORITY_HOST", "login.microsoftonline.us")
+  let s = azure.session_as(app()?, pretend.quick())
+  let _ = s.token(azure.KeyVault)
+  assert_has_prefix(http.sent()[0].url, "https://login.microsoftonline.us/")
+  s.close()
+
+  for bad in ["http://login.example", "https://login.microsoftonline.com@evil.example", "https://evil.example\\@login.microsoftonline.com", "https://"] {
+    env.set("AZURE_AUTHORITY_HOST", bad)
+    let other = azure.session_as(app()?, pretend.quick())
+    pretend.assert_has(pretend.failure(other.token(azure.KeyVault)), "Invalid: azure: the address of Microsoft Entra ID")
+    other.close()
+  }
+  assert_eq(http.sent().len(), 1)
+}
+
+fn assert_has_prefix(text: String, start: String) {
+  assert_eq(text.starts_with(start) ? start : text, start)
+}
+
+fn test_a_certificate() -> ! {
+  let home = pretend.clean()
+  http.fake_with(entra(shared.number(0)))
+  let pem = pretend.certificate()
+  var c = pretend.quick()
+  c.send_certificate = true
+  let s = azure.session_as(azure.app_with_certificate(pretend.TENANT, pretend.CLIENT, pem)?, c)
+  assert_eq(s.token(azure.KeyVault)?.text, "token-1")
+
+  let q = http.sent()[0]
+  assert_eq(field(q, "client_secret"), "")
+  assert_eq(field(q, "client_assertion_type"), "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+  let proof = field(q, "client_assertion")
+  let public = x509.parse_pem(pem)?.public_key.pem()
+  let claims: Claims = jwt.guard(jwt.key(jwt.PS256, public)?).ignore_audience().read(proof)
+  let address = "https://login.microsoftonline.com/{pretend.TENANT}/oauth2/v2.0/token"
+  assert_eq([claims.iss, claims.sub, claims.aud], [pretend.CLIENT, pretend.CLIENT, address])
+  assert_eq(claims.exp - claims.iat, 600)
+  assert(claims.jti.len() > 15, "each has a name of its own")
+
+  // Entra finds the certificate by its SHA-256, and has the chain.
+  let head = url.decode(proof.split(".")[0])
+  let shown = (base64.url_decode(head) ?? "".to_bytes()).to_string() ?? ""
+  let der = x509.parse_pem(pem)?.der
+  pretend.assert_has(shown, '"x5t#S256":"' + base64.url_encode(crypto.sha256(der)) + '"')
+  pretend.assert_has(shown, '"alg":"PS256"')
+  pretend.assert_has(shown, base64.encode(der))
+  s.close()
+
+  // From a file, and without the chain.
+  fs.write("{home}/shop.pem", pem)
+  let from_file = azure.session_as(azure.app_with_certificate_file(pretend.TENANT, pretend.CLIENT, "{home}/shop.pem")?, pretend.quick())
+  let _ = from_file.token(azure.KeyVault)
+  let second = field(http.sent()[1], "client_assertion").split(".")[0]
+  pretend.assert_lacks((base64.url_decode(second) ?? "".to_bytes()).to_string() ?? "", "x5c")
+  from_file.close()
+}
+
+type Claims {
+  iss: String
+  sub: String
+  aud: String
+  jti: String
+  iat: Int
+  exp: Int
+}
+
+fn test_certificates_that_arent() -> ! {
+  let _ = pretend.clean()
+  let pem = pretend.certificate()
+  let other = pretend.certificate()
+  let key = x509.private_key_pem(pem)?.pem()
+  let with = fn(text: String) => pretend.failure(azure.app_with_certificate(pretend.TENANT, pretend.CLIENT, text))
+  pretend.assert_has(with("bonjour"), "Invalid: azure: the private key can't be read")
+  pretend.assert_has(with(key), "Invalid: azure: the certificate can't be read")
+  pretend.assert_has(with(key + x509.parse_pem(other)?.pem()), "Invalid: azure: the private key isn't the certificate's")
+  pretend.assert_has(with(x509.generate_p256()?.pem()), "Invalid: azure: Microsoft Entra ID takes certificates with an RSA key only")
+
+  // The one that the key belongs to is found among others, and goes first.
+  let both = azure.app_with_certificate(pretend.TENANT, pretend.CLIENT, x509.parse_pem(other)?.pem() + pem)
+  let proof = both.prove("https://login.example/token", true)?.fields["client_assertion"] ?? ""
+  let head: Head = json.decode((base64.url_decode(proof.split(".")[0]) ?? "".to_bytes()).to_string() ?? "")
+  assert_eq(head.x5c, [base64.encode(x509.parse_pem(pem)?.der), base64.encode(x509.parse_pem(other)?.der)])
+}
+
+type Head {
+  x5c: List[String]
+}
+
+// Kubernetes writes the file again every hour.
+fn test_a_file_that_changes() -> ! {
+  let home = pretend.clean()
+  http.fake_with(entra(shared.number(0)))
+  let path = "{home}/proof"
+  fs.write(path, "first\n")
+  let s = azure.session_as(azure.app_on_kubernetes(pretend.TENANT, pretend.CLIENT, path)?, pretend.quick())
+  let _ = s.token(azure.KeyVault)
+  fs.write(path, "second")
+  let _ = s.token(azure.ResourceManager)
+  assert_eq(http.sent().map(fn(q) => field(q, "client_assertion")), ["first", "second"])
+
+  fs.write(path, "")
+  pretend.assert_has(pretend.failure(s.token(azure.StorageData)), "Unauthorized: azure: the proof of who the application is, is empty")
+  fs.remove(path)
+  pretend.assert_has(pretend.failure(s.token(azure.ServiceBus)), "azure: the function that gives a proof failed")
+  s.close()
+  pretend.assert_has(pretend.failure(azure.app_on_kubernetes(pretend.TENANT, pretend.CLIENT, "")), "Invalid: azure: which file?")
+}
+
+fn test_a_proof_of_your_own() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(entra(shared.number(0)))
+  let s = azure.session_as(azure.app_with_proof(pretend.TENANT, pretend.CLIENT, fn() => "mine")?, pretend.quick())
+  let _ = s.token(azure.KeyVault)
+  assert_eq(field(http.sent()[0], "client_assertion"), "mine")
+  s.close()
+}
+
+fn test_applications_that_arent() -> ! {
+  let _ = pretend.clean()
+  for tenant in ["", "a/b", "..", ".x", "a b", "a?b", "a..b"] {
+    pretend.assert_has(pretend.failure(azure.app_with_secret(tenant, pretend.CLIENT, "x")), "Invalid: azure: the tenant")
+  }
+  pretend.assert_has(pretend.failure(azure.app_with_secret("shop.onmicrosoft.com", "a&b", "x")), "Invalid: azure: the application's id")
+  pretend.assert_has(pretend.failure(azure.app_with_secret(pretend.TENANT, pretend.CLIENT, "")), "Invalid: azure: the application's secret is empty")
+  let open = azure.app_for_people("organizations", pretend.CLIENT)
+  pretend.assert_has(pretend.failure(azure.session_as(open, pretend.quick())), "Invalid: azure: an application on its own needs a secret")
+  assert_eq(open.prove("https://login.example", false)?.fields.len(), 0)
+}
+
+// ================================================================ what goes wrong
+
+fn refused(body: String, status: Int) -> fn(http.Sent) -> http.Response! {
+  fn(_s) => http.text(body).status(status)
+}
+
+// Entra can repeat what it was sent: the secret stays out of the message.
+fn test_a_wrong_secret() -> ! {
+  let _ = pretend.clean()
+  let body = '{"error":"invalid_client","error_description":"AADSTS7000215: Invalid client secret ' + pretend.SECRET + ' provided.\r\nTrace ID: 12","error_codes":[7000215],"suberror":"bad"}'
+  http.fake_with(refused(body, 401))
+  let s = azure.session_as(app()?, pretend.quick())
+  match s.token(azure.KeyVault) {
+    ok(_) -> panic("no token should come")
+    err(e) -> {
+      assert_eq(pretend.kind_of(e), "Unauthorized")
+      assert_eq(e.message, "azure: Microsoft Entra ID, asked for {pretend.CLIENT}: AADSTS7000215: Invalid client secret [hidden] provided. [invalid_client]")
+      assert_eq(e.fields["aadsts"] ?? "", "7000215")
+      assert_eq(e.fields["inner"] ?? "", "bad")
+    }
+  }
+  assert_eq(http.sent().len(), 1)
+  s.close()
+}
+
+// Too many questions, and a server's error: again, after a pause. A redirect isn't
+// followed, since the secret would go with it.
+fn test_tried_again() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => match count.add(1) {
+    1 -> http.text("").status(503)
+    2 -> http.text("<html>busy</html>").status(429).with_header("Retry-After", "0")
+    3 -> Unavailable("nobody there")
+    _ -> pretend.token_answer("at-last", 3600)
+  })
+  let s = azure.session_as(app()?, pretend.quick())
+  assert_eq(s.token(azure.KeyVault)?.text, "at-last")
+  assert_eq(count.get(), 4)
+  s.close()
+
+  http.fake_with(fn(_s) => http.text("").status(302).with_header("Location", "https://evil.example/"))
+  let other = azure.session_as(app()?, pretend.quick())
+  pretend.assert_has(pretend.failure(other.token(azure.KeyVault)), "Failed: azure: Microsoft Entra ID")
+  assert_eq(http.sent().len(), 1)
+  other.close()
+}
+
+fn test_answers_that_arent_tokens() -> ! {
+  let _ = pretend.clean()
+  let long = "a".repeat(70_000)
+  for pair in [
+    ["<html>hello</html>", "answered with something that isn't a token"],
+    ["\{\}", "gave no token"],
+    ['{"access_token":"a b"}', "a token with something strange in it"],
+    ['{"access_token":"a\\r\\nX: y"}', "a token with something strange in it"],
+    ['{"access_token":"' + long + '"}', "a token that is too long"],
+    ['{"access_token":"x","expires_in":-5}', "a token that has already ended"]
+  ] {
+    http.fake_with(refused(pair[0], 200))
+    let s = azure.session_as(app()?, pretend.quick())
+    let got = pretend.failure(s.token(azure.KeyVault))
+    pretend.assert_has(got, "Unavailable: ")
+    pretend.assert_has(got, pair[1])
+    s.close()
+  }
+}
+
+// ================================================================ people
+
+fn test_in_a_persons_name() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => http.text('{"access_token":"for-' + "{count.add(1)}" + '","expires_in":"3600","refresh_token":"again"}'))
+  let s = azure.session_for_user(app()?, "the-persons-token", pretend.quick())
+  assert_eq(s.token(azure.MicrosoftGraph)?.text, "for-1")
+  let q = http.sent()[0]
+  assert_eq(field(q, "grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer")
+  assert_eq(field(q, "requested_token_use"), "on_behalf_of")
+  assert_eq(field(q, "assertion"), "the-persons-token")
+  assert_eq(field(q, "scope"), "https://graph.microsoft.com/.default offline_access openid profile")
+  assert_eq(s.kind(), azure.Person)
+
+  // The refresh token goes on where the person's own has ended.
+  assert_eq(s.token(azure.KeyVault)?.text, "for-2")
+  let next = http.sent()[1]
+  assert_eq([field(next, "grant_type"), field(next, "refresh_token"), field(next, "assertion")], ["refresh_token", "again", ""])
+  s.close()
+
+  pretend.assert_has(pretend.failure(azure.session_for_user(azure.app_for_people("organizations", pretend.CLIENT)?, "x", pretend.quick())), "Invalid: azure: to ask in a person's name")
+  pretend.assert_has(pretend.failure(azure.session_for_user(app()?, "a b", pretend.quick())), "azure: the person gave a token with something strange")
+}
+
+fn test_a_refresh_token() -> ! {
+  let _ = pretend.clean()
+  let kept: Channel[String] = channel()
+  http.fake_with(fn(_s) => http.text('{"access_token":"x","refresh_token":"newer"}'))
+  var c = pretend.quick()
+  c.on_refresh_token = fn(text: String) -> ! {
+    kept.send(text)
+  }
+  let mine = azure.app_for_people("organizations", pretend.CLIENT)
+  let s = azure.session_with_refresh_token(mine, "older", c)
+  let _ = s.token(azure.KeyVault)
+  let _ = s.token(azure.StorageData)
+  assert_eq(http.sent().map(fn(q) => field(q, "refresh_token")), ["older", "newer"])
+  kept.close()
+  assert_eq(kept.receive(), "newer")
+  assert_eq(kept.receive(), none)
+  s.close()
+
+  // One that ended says that the person has to sign in again.
+  http.fake_with(refused('{"error":"invalid_grant","error_description":"AADSTS700082: The refresh token has expired"}', 400))
+  let old = azure.session_with_refresh_token(mine, "older", pretend.quick())
+  match old.token(azure.KeyVault) {
+    ok(_) -> panic("no token should come")
+    err(e) -> {
+      assert_eq(azure.needs_login(e), true)
+      assert_eq(pretend.kind_of(e), "Unauthorized")
+    }
+  }
+  old.close()
+
+  // Without either, somebody has to sign in.
+  let nobody = azure.session_from_source(person.Person(mine, person.Hidden(""), shared.table()), pretend.quick())
+  match nobody.token(azure.KeyVault) {
+    ok(_) -> panic("no token should come")
+    err(e) -> assert_eq(azure.needs_login(e), true)
+  }
+  nobody.close()
+}
+
+let CODE = '{"device_code":"the-long-code","user_code":"ABCD-1234","verification_uri":"https://microsoft.com/devicelogin","message":"Open the page and write ABCD-1234","expires_in":900,"interval":1}'
+
+fn on_device(answers: List[String], c: azure.Settings) -> azure.Session! {
+  let count = shared.number(0)
+  http.fake_with(fn(s: http.Sent) => s.url.ends_with("/devicecode") ? http.text(CODE) : device_answer(answers[count.add(1) - 1]))
+  azure.session_on_device(azure.app_for_people("organizations", pretend.CLIENT)?, fn(d) {
+    assert_eq([d.code, d.address, "{d.seconds}"], ["ABCD-1234", "https://microsoft.com/devicelogin", "900"])
+  }, c)
+}
+
+fn device_answer(what: String) -> http.Response! {
+  match what {
+    "down" -> Unavailable("nobody there")
+    "good" -> http.text('{"access_token":"x","refresh_token":"the-refresh"}')
+    "poor" -> http.text('{"access_token":"x"}')
+    _ -> http.text('{"error":"' + what + '","error_description":"not yet"}').status(400)
+  }
+}
+
+fn test_on_another_device() -> ! {
+  let _ = pretend.clean()
+  let s = on_device(["authorization_pending", "down", "good", "good"], pretend.quick())
+  assert_eq(field(http.sent()[1], "device_code"), "the-long-code")
+  assert_eq(s.token(azure.KeyVault)?.text, "x")
+  assert_eq(field(http.sent()[4], "refresh_token"), "the-refresh")
+  s.close()
+
+  pretend.assert_has(pretend.failure(on_device(["authorization_declined"], pretend.quick())), "Forbidden: azure: the person said no")
+  pretend.assert_has(pretend.failure(on_device(["expired_token"], pretend.quick())), "Unavailable: azure: nobody signed in with the code in time")
+  pretend.assert_has(pretend.failure(on_device(["invalid_client"], pretend.quick())), "Unauthorized: azure: Microsoft Entra ID")
+  pretend.assert_has(pretend.failure(on_device(["poor"], pretend.quick())), "gave no refresh token")
+
+  // `slow_down` waits longer than there's time for here.
+  var c = pretend.quick()
+  c.device_limit_ms = 1_500
+  pretend.assert_has(pretend.failure(on_device(["slow_down"], c)), "Unavailable: azure: nobody signed in")
+}
+
+fn test_codes_that_arent() -> ! {
+  let _ = pretend.clean()
+  let with = fn(body: String) -> String {
+    http.fake_with(fn(_s) => http.text(body))
+    let mine = azure.app_for_people("organizations", pretend.CLIENT) ?? panic("it's a good one")
+    pretend.failure(azure.session_on_device(mine, fn(_d) { panic("there's nothing to show") }, pretend.quick()))
+  }
+  pretend.assert_has(with("no"), "something that isn't a code")
+  pretend.assert_has(with("\{\}"), "gave no code to sign in with")
+}
+
+// ================================================================ other sources
+
+fn test_a_token_that_you_have() -> ! {
+  let _ = pretend.clean()
+  let s = azure.session_with_token("mine", pretend.quick())
+  assert_eq(s.token(azure.KeyVault)?.text, "mine")
+  assert_eq(s.token(azure.KeyVault)?.seconds_left(), none)
+  assert_eq(s.kind(), azure.GivenToken)
+  s.close()
+  pretend.assert_has(pretend.failure(azure.session_with_token("", pretend.quick())), "azure: the program gave no token")
+
+  let none_ = azure.session_without_credentials(pretend.quick())
+  pretend.assert_has(pretend.failure(none_.token(azure.KeyVault)), "Unauthorized: azure: this session has no credentials")
+  none_.close()
+}
+
+fn test_a_function_of_yours() -> ! {
+  let _ = pretend.clean()
+  let s = azure.session_from_function(fn(scope: String) => azure.Token("for {scope.len()}", 0), pretend.quick())
+  assert_eq(s.token(azure.KeyVault)?.text, "for 32")
+  assert_eq(s.kind(), azure.OwnSource)
+  s.close()
+}
+
+// ================================================================ jobs
+
+fn test_azure_pipelines() -> ! {
+  let _ = pretend.clean()
+  let make = fn() => azure.app_in_pipelines(pretend.TENANT, pretend.CLIENT, "connection-7", pretend.quick())
+  pretend.assert_has(pretend.failure(make()), "Unauthorized: azure: this isn't a job of Azure Pipelines")
+  env.set("SYSTEM_OIDCREQUESTURI", "https://dev.example/oidc")
+  pretend.assert_has(pretend.failure(make()), "SYSTEM_ACCESSTOKEN: $(System.AccessToken)")
+  env.set("SYSTEM_ACCESSTOKEN", "the-jobs-token")
+  let count = shared.number(0)
+  http.fake_with(fn(s: http.Sent) => s.url.starts_with("https://dev.example") ? http.text(count.add(1) == 1 ? '{"oidcToken":"proof"}' : "no") : pretend.token_answer("x", 3600))
+  let s = azure.session_as(make()?, pretend.quick())
+  let _ = s.token(azure.KeyVault)
+  let q = http.sent()[0]
+  assert_eq([q.method, q.url], ["POST", "https://dev.example/oidc?api-version=7.1&serviceConnectionId=connection-7"])
+  assert_eq(pretend.header(q, "authorization"), "Bearer the-jobs-token")
+  assert_eq(field(http.sent()[1], "client_assertion"), "proof")
+  pretend.assert_has(pretend.failure(s.token(azure.ServiceBus)), "Azure Pipelines gave no proof")
+  s.close()
+
+  // The job's token goes nowhere without https.
+  env.set("SYSTEM_OIDCREQUESTURI", "http://dev.example/oidc")
+  pretend.assert_has(pretend.failure(make()), "Invalid: azure: SYSTEM_OIDCREQUESTURI doesn't begin with https://")
+}
+
+fn test_github_actions() -> ! {
+  let _ = pretend.clean()
+  let make = fn() => azure.app_on_github(pretend.TENANT, pretend.CLIENT, pretend.quick())
+  pretend.assert_has(pretend.failure(make()), "this isn't a job of GitHub Actions")
+  env.set("ACTIONS_ID_TOKEN_REQUEST_URL", "https://actions.example/token?api=1")
+  env.set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "the-jobs-token")
+  http.fake_with(fn(s: http.Sent) => s.url.starts_with("https://actions.example") ? http.text('{"value":"proof"}') : pretend.token_answer("x", 3600))
+  let s = azure.session_as(make()?, pretend.quick())
+  let _ = s.token(azure.KeyVault)
+  assert_eq(http.sent()[0].url, "https://actions.example/token?api=1&audience=api%3A%2F%2FAzureADTokenExchange")
+  assert_eq(http.sent()[0].method, "GET")
+  assert_eq(field(http.sent()[1], "client_assertion"), "proof")
+  s.close()
+}
+
+// ================================================================ continuous access
+
+fn test_tokens_that_can_be_taken_back() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(entra(shared.number(0)))
+  var c = pretend.quick()
+  c.continuous_access = true
+  let s = azure.session_as(app()?, c)
+  let _ = s.token(azure.MicrosoftGraph)
+  assert_eq(field(http.sent()[0], "claims"), '{"access_token":{"xms_cc":{"values":["cp1"]}}}')
+  s.close()
+}

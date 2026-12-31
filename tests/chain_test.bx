@@ -1,0 +1,294 @@
+// Where `azure.session()` looks, in which order, and how that's restricted; and the tools
+// of a developer, which are small programs here.
+
+import azure
+import env
+import fs
+import http
+import shared
+import tests.pretend
+
+// A computer where a program `name` prints `said`, and writes down how it was called.
+fn install(home: String, name: String, script: String) -> ! {
+  fs.write("{home}/{name}", "#!/bin/sh\n{script}\n")
+  fs.set_permissions("{home}/{name}", "700")
+}
+
+fn says(home: String, text: String) -> String {
+  "echo \"$@\" > {home}/called; printf '%s' '{text}'"
+}
+
+let CLI = '{"accessToken":"from-az","expiresOn":"2026-01-01 10:00:00.000000","expires_on":4000000000,"tokenType":"Bearer"}'
+
+fn ask(c: azure.Settings) -> String {
+  let s = azure.session_with(c) catch e {
+    return "{pretend.kind_of(e)}: {e.message}"
+  }
+  let out = match s.token(azure.KeyVault) {
+    ok(t) -> "{s.kind().text()} {t.text}"
+    err(e) -> "{pretend.kind_of(e)}: {e.message}"
+  }
+  s.close()
+  out
+}
+
+// Entra says who asked; the machine's service isn't there.
+fn only_entra(s: http.Sent) -> http.Response! {
+  if s.url.starts_with("http://169.254") {
+    return Unavailable("nobody there")
+  }
+  pretend.token_answer(s.body.contains("client_secret") ? "by-secret" : "by-proof", 3600)
+}
+
+fn all_of_them(home: String) -> ! {
+  env.set("AZURE_TENANT_ID", pretend.TENANT)
+  env.set("AZURE_CLIENT_ID", pretend.CLIENT)
+  env.set("AZURE_CLIENT_SECRET", pretend.SECRET)
+  fs.write("{home}/proof", "the-proof")
+  env.set("AZURE_FEDERATED_TOKEN_FILE", "{home}/proof")
+  install(home, "az", says(home, CLI))
+  install(home, "azd", says(home, '{"token":"from-azd","expiresOn":"2099-01-01T10:00:00Z"}'))
+  install(home, "pwsh", says(home, '{"token":"from-pwsh","expires_on":4000000000}'))
+}
+
+fn test_the_order() -> ! {
+  let home = pretend.clean()
+  http.fake_with(only_entra)
+  all_of_them(home)
+  let c = pretend.quick()
+  assert_eq(ask(c), "EnvironmentCredential by-secret")
+  env.set("AZURE_CLIENT_SECRET", "")
+  assert_eq(ask(c), "WorkloadIdentityCredential by-proof")
+  env.set("AZURE_FEDERATED_TOKEN_FILE", "")
+  assert_eq(ask(c), "AzureCLICredential from-az")
+  fs.remove("{home}/az")
+  assert_eq(ask(c), "AzureDeveloperCLICredential from-azd")
+  fs.remove("{home}/azd")
+  assert_eq(ask(c), "AzurePowerShellCredential from-pwsh")
+  fs.remove("{home}/pwsh")
+  let nothing = ask(c)
+  pretend.assert_has(nothing, "Unauthorized: azure: no credentials gave a token. For a developer: az login.")
+  for name in ["EnvironmentCredential", "WorkloadIdentityCredential", "ManagedIdentityCredential", "AzureCLICredential", "AzureDeveloperCLICredential", "AzurePowerShellCredential"] {
+    pretend.assert_has(nothing, name)
+  }
+}
+
+fn test_a_certificate_in_the_variables() -> ! {
+  let home = pretend.clean()
+  http.fake_with(only_entra)
+  env.set("AZURE_TENANT_ID", pretend.TENANT)
+  env.set("AZURE_CLIENT_ID", pretend.CLIENT)
+  fs.write("{home}/shop.pem", pretend.certificate()?)
+  env.set("AZURE_CLIENT_CERTIFICATE_PATH", "{home}/shop.pem")
+  assert_eq(ask(pretend.quick()), "EnvironmentCredential by-proof")
+
+  // A file that isn't there is a mistake to tell, not a reason to be somebody else.
+  env.set("AZURE_CLIENT_CERTIFICATE_PATH", "{home}/nothing.pem")
+  install(home, "az", says(home, CLI))
+  pretend.assert_has(ask(pretend.quick()), "the file of AZURE_CLIENT_CERTIFICATE_PATH")
+}
+
+// A wrong secret ends it: going on as the developer would hide the mistake.
+fn test_a_mistake_isnt_skipped() -> ! {
+  let home = pretend.clean()
+  all_of_them(home)
+  http.fake_with(fn(_s) => http.text('{"error":"invalid_client","error_description":"AADSTS7000215: wrong"}').status(401))
+  pretend.assert_has(ask(pretend.quick()), "Unauthorized: azure: Microsoft Entra ID, asked for {pretend.CLIENT}: AADSTS7000215")
+}
+
+fn test_restricted() -> ! {
+  let home = pretend.clean()
+  http.fake_with(only_entra)
+  all_of_them(home)
+  env.set("AZURE_TOKEN_CREDENTIALS", "DEV")
+  assert_eq(ask(pretend.quick()), "AzureCLICredential from-az")
+  env.set("AZURE_TOKEN_CREDENTIALS", "prod")
+  assert_eq(ask(pretend.quick()), "EnvironmentCredential by-secret")
+  env.set("AZURE_TOKEN_CREDENTIALS", "workloadidentitycredential")
+  assert_eq(ask(pretend.quick()), "WorkloadIdentityCredential by-proof")
+  env.set("AZURE_TOKEN_CREDENTIALS", "everything")
+  pretend.assert_has(ask(pretend.quick()), "Invalid: azure: AZURE_TOKEN_CREDENTIALS is prod, dev")
+
+  // The program's own list wins.
+  var c = pretend.quick()
+  c.credentials = [azure.AzurePowerShell, azure.AzureCli]
+  assert_eq(ask(c), "AzurePowerShellCredential from-pwsh")
+  c.credentials = [azure.GivenToken]
+  pretend.assert_has(ask(c), "Invalid: azure: `credentials` has the kinds that can be looked for")
+}
+
+fn machine(s: http.Sent) -> http.Response! {
+  if pretend.header(s, "metadata") == "" {
+    return http.text('{"error":"invalid_request","error_description":"Required metadata header not specified"}').status(400)
+  }
+  s.url.contains("client_id") and not s.url.contains("client_id={pretend.CLIENT}") ? http.text('{"error":"invalid_request","error_description":"Identity not found"}').status(400) : http.text('{"access_token":"machine","expires_in":"3600"}')
+}
+
+fn test_a_machine() -> ! {
+  let home = pretend.clean()
+  http.fake_with(machine)
+  assert_eq(ask(pretend.quick()), "ManagedIdentityCredential machine")
+
+  // Which identity: AZURE_CLIENT_ID says, and the settings before it.
+  env.set("AZURE_CLIENT_ID", pretend.CLIENT)
+  assert_eq(ask(pretend.quick()), "ManagedIdentityCredential machine")
+  pretend.assert_has(http.sent()[3].url, "client_id={pretend.CLIENT}")
+
+  // A machine without that identity goes on with the developer's tools.
+  var c = pretend.quick()
+  c.identity = azure.ByClientId("other")
+  install(home, "az", says(home, CLI))
+  assert_eq(ask(c), "AzureCLICredential from-az")
+
+  // When only that is allowed, nobody looks first.
+  let before = http.sent().len()
+  c.credentials = [azure.ManagedIdentity]
+  c.identity = azure.SystemAssigned
+  env.set("AZURE_CLIENT_ID", "")
+  assert_eq(ask(c), "ManagedIdentityCredential machine")
+  assert_eq(http.sent().len(), before + 1)
+}
+
+// Once one gave a token, it's always that one.
+fn test_it_stays_the_same() -> ! {
+  let home = pretend.clean()
+  http.fake_with(only_entra)
+  install(home, "az", "exit 1")
+  install(home, "azd", says(home, '{"token":"from-azd","expiresOn":"2099-01-01T10:00:00Z"}'))
+  let s = azure.session_with(pretend.quick())
+  assert_eq(s.kind(), azure.AzureCli)
+  assert_eq(s.token(azure.KeyVault)?.text, "from-azd")
+  assert_eq(s.kind(), azure.AzureDeveloperCli)
+  install(home, "az", says(home, CLI))
+  assert_eq(s.token(azure.ServiceBus)?.text, "from-azd")
+  s.close()
+
+  // All of them failed: what each said.
+  install(home, "az", "echo 'Please run az login to setup account.' >&2; exit 1")
+  install(home, "azd", "echo broken >&2; exit 3")
+  let got = ask(pretend.quick())
+  pretend.assert_has(got, "AzureCLICredential: azure: sign in first: az login")
+  pretend.assert_has(got, "AzureDeveloperCLICredential: azure: `azd` ended with the code 3: broken")
+}
+
+fn test_the_usual_session() -> ! {
+  let home = pretend.clean()
+  http.fake_with(only_entra)
+  install(home, "az", says(home, CLI))
+  let s = azure.session()
+  assert_eq(s.token(azure.KeyVault)?.text, "from-az")
+  s.close()
+}
+
+// ================================================================ tools
+
+fn tool(kind: azure.Kind, c: azure.Settings) -> String {
+  let s = azure.session_with_tool(kind, c) catch e {
+    return "{pretend.kind_of(e)}: {e.message}"
+  }
+  let got = s.token(azure.KeyVault)
+  s.close()
+  match got {
+    ok(t) -> t.text
+    err(e) -> "{pretend.kind_of(e)}: {e.message}"
+  }
+}
+
+fn test_how_tools_are_called() -> ! {
+  let home = pretend.clean()
+  all_of_them(home)
+  var c = pretend.quick()
+  c.tenant = "shop.onmicrosoft.com"
+  c.subscription = "Shop of Montréal"
+  assert_eq(tool(azure.AzureCli, c), "from-az")
+  assert_eq(fs.read("{home}/called")?.trim(), "account get-access-token --output json --resource https://vault.azure.net --tenant shop.onmicrosoft.com --subscription Shop of Montréal")
+  assert_eq(tool(azure.AzureDeveloperCli, c), "from-azd")
+  assert_eq(fs.read("{home}/called")?.trim(), "auth token --output json --no-prompt --scope https://vault.azure.net/.default --tenant-id shop.onmicrosoft.com")
+  assert_eq(tool(azure.AzurePowerShell, c), "from-pwsh")
+  pretend.assert_has(fs.read("{home}/called")?, "Get-AzAccessToken -ResourceUrl 'https://vault.azure.net' -TenantId 'shop.onmicrosoft.com'")
+  c.tenant = ""
+  assert_eq(tool(azure.AzurePowerShell, c), "from-pwsh")
+  pretend.assert_lacks(fs.read("{home}/called")?, "TenantId")
+  pretend.assert_has(tool(azure.Environment, c), "Invalid: azure: the tools are")
+}
+
+// What goes in a command can't end it and begin another.
+fn test_nothing_strange_in_a_command() -> ! {
+  let home = pretend.clean()
+  all_of_them(home)
+  var c = pretend.quick()
+  for bad in ["a; rm -rf /", "$(x)", "-x", "a'b", "a\nb"] {
+    c.subscription = bad
+    pretend.assert_has(tool(azure.AzureCli, c), "Invalid: azure: the subscription's name has something strange")
+  }
+  c.subscription = ""
+  c.tenant = "a'; exit; '"
+  pretend.assert_has(tool(azure.AzurePowerShell, c), "Invalid: azure: the tenant")
+  let s = azure.session_with_tool(azure.AzurePowerShell, pretend.quick())
+  for bad in ["https://a'b/.default", "-rf", "a b"] {
+    pretend.assert_has(pretend.failure(s.token_for(bad)), "Invalid: azure: what the token is for has something strange")
+  }
+  s.close()
+  assert_eq(fs.exists("{home}/called"), false)
+}
+
+fn test_tools_that_dont_work() -> ! {
+  let home = pretend.clean()
+  let c = pretend.quick()
+  pretend.assert_has(tool(azure.AzureCli, c), "Unauthorized: azure: `az` isn't on this computer")
+
+  // Only whole folders of PATH count: not this one, whatever is in it.
+  env.set("PATH", ".:")
+  pretend.assert_has(tool(azure.AzureCli, c), "`az` isn't on this computer")
+  env.set("PATH", "{home}/")
+
+  install(home, "az", "echo hello")
+  pretend.assert_has(tool(azure.AzureCli, c), "Unavailable: azure: `az` answered with something that isn't a token")
+  install(home, "az", "echo '\{\}'")
+  pretend.assert_has(tool(azure.AzureCli, c), "Unavailable: azure: `az` gave no token")
+  install(home, "az", "echo 'AADSTS50173: The provided grant has expired' >&2; exit 1")
+  pretend.assert_has(tool(azure.AzureCli, c), "Unauthorized: azure: sign in first: az login")
+
+  // An old one, which says the end in a time without a zone.
+  install(home, "az", says(home, '{"accessToken":"old","expiresOn":"2026-01-01 10:00:00.000000"}'))
+  assert_eq(tool(azure.AzureCli, c), "old")
+
+  // Not a program at all.
+  fs.write("{home}/az", "bonjour")
+  fs.set_permissions("{home}/az", "600")
+  pretend.assert_has(tool(azure.AzureCli, c), "Unavailable: azure: `az`")
+}
+
+fn test_tools_that_never_end() -> ! {
+  let home = pretend.clean()
+  var c = pretend.quick()
+  c.tool_timeout_ms = 300
+  c.tries = 1
+  install(home, "az", "/bin/sleep 20")
+  pretend.assert_has(tool(azure.AzureCli, c), "Unavailable: azure: `az`")
+  c.tool_timeout_ms = 3_000
+  install(home, "az", "while true; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; done")
+  pretend.assert_has(tool(azure.AzureCli, c), "Unavailable: azure: `az`")
+}
+
+// A service that takes a token back wants the person, not the tool.
+fn test_a_tool_cant_answer_claims() -> ! {
+  let home = pretend.clean()
+  install(home, "az", says(home, CLI))
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => match count.add(1) {
+    1 -> http.text("").status(401).with_header("WWW-Authenticate", 'Bearer realm="", error="insufficient_claims", claims="eyJhY2Nlc3NfdG9rZW4iOnt9fQ=="')
+    _ -> http.text("\{\}")
+  })
+  let s = azure.session_with_tool(azure.AzureCli, pretend.quick())
+  let got: Empty! = s.service(azure.MicrosoftGraph)?.get("/v1.0/me")
+  match got {
+    ok(_) -> panic("it shouldn't work")
+    err(e) -> assert_eq(azure.needs_login(e), true)
+  }
+  s.close()
+}
+
+type Empty {
+  value: String = ""
+}

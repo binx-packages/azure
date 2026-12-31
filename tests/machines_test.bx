@@ -1,0 +1,234 @@
+// The identity of Azure's machines: each kind of place, with a server that answers as
+// Microsoft's documentation says.
+
+import azure
+import credentials.managed
+import env
+import fs
+import http
+import shared
+import tests.pretend
+import tokens.source.{Want}
+
+let RESOURCE = "resource=https%3A%2F%2Fvault.azure.net"
+
+fn good(_s: http.Sent) -> http.Response! {
+  http.text('{"access_token":"machine","expires_in":"3600","expires_on":"4000000000","resource":"x","token_type":"Bearer"}')
+}
+
+fn ask(identity: azure.Identity) -> String {
+  let s = azure.session_on_azure(identity, pretend.quick())
+  let out = match s.token(azure.KeyVault) {
+    ok(t) -> t.text
+    err(e) -> "{pretend.kind_of(e)}: {e.message}"
+  }
+  s.close()
+  out
+}
+
+fn last() -> http.Sent {
+  let all = http.sent()
+  all[all.len() - 1]
+}
+
+fn test_a_virtual_machine() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(good)
+  assert_eq(ask(azure.SystemAssigned), "machine")
+  let base = "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&{RESOURCE}"
+  assert_eq(last().url, base)
+  assert_eq(last().method, "GET")
+  assert_eq(pretend.header(last(), "metadata"), "true")
+
+  // Identities that were assigned to it.
+  assert_eq(ask(azure.ByClientId("a b")), "machine")
+  assert_eq(last().url, "{base}&client_id=a%20b")
+  assert_eq(ask(azure.ByObjectId("7")), "machine")
+  assert_eq(last().url, "{base}&object_id=7")
+  assert_eq(ask(azure.ByResourceId("/subscriptions/1")), "machine")
+  assert_eq(last().url, "{base}&msi_res_id=%2Fsubscriptions%2F1")
+}
+
+// It's away while it's updated.
+fn test_a_virtual_machine_that_waits() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  http.fake_with(fn(s: http.Sent) => match count.add(1) {
+    1 -> http.text("").status(404)
+    2 -> http.text("").status(410)
+    3 -> http.text("").status(500)
+    4 -> http.text("").status(429)
+    _ -> good(s)
+  })
+  assert_eq(ask(azure.SystemAssigned), "machine")
+  assert_eq(count.get(), 5)
+
+  http.fake_with(fn(_s) => http.text('{"error":"invalid_request","error_description":"Identity not found"}').status(400))
+  pretend.assert_has(ask(azure.SystemAssigned), "Unauthorized: azure: this machine has no such identity")
+  http.fake_with(fn(_s) => http.text('{"error":"invalid_resource","error_description":"no such thing"}').status(400))
+  pretend.assert_has(ask(azure.SystemAssigned), "Invalid: azure: the machine's identity service: no such thing [invalid_resource]")
+}
+
+fn test_app_service() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(good)
+  env.set("IDENTITY_ENDPOINT", "http://127.0.0.1:41741/msi/token")
+  env.set("IDENTITY_HEADER", "the-header")
+  assert_eq(ask(azure.SystemAssigned), "machine")
+  let base = "http://127.0.0.1:41741/msi/token?api-version=2019-08-01&{RESOURCE}"
+  assert_eq(last().url, base)
+  assert_eq(pretend.header(last(), "x-identity-header"), "the-header")
+  let _ = ask(azure.ByClientId("c"))
+  assert_eq(last().url, "{base}&client_id=c")
+  let _ = ask(azure.ByObjectId("o"))
+  assert_eq(last().url, "{base}&principal_id=o")
+  let _ = ask(azure.ByResourceId("r"))
+  assert_eq(last().url, "{base}&mi_res_id=r")
+
+  // Its header is as good as a password: no message has it.
+  http.fake_with(fn(_s) => http.text('{"code":"x","message":"wrong the-header"}').status(400))
+  pretend.assert_has(ask(azure.SystemAssigned), "wrong [hidden]")
+
+  env.set("IDENTITY_SERVER_THUMBPRINT", "12AB")
+  pretend.assert_has(ask(azure.SystemAssigned), "Invalid: azure: Service Fabric")
+}
+
+fn test_machine_learning() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(good)
+  env.set("MSI_ENDPOINT", "http://127.0.0.1:46808/token?x=1")
+  env.set("MSI_SECRET", "the-secret-word")
+  assert_eq(ask(azure.SystemAssigned), "machine")
+  let base = "http://127.0.0.1:46808/token?x=1&api-version=2017-09-01&{RESOURCE}"
+  assert_eq(last().url, base)
+  assert_eq(pretend.header(last(), "secret"), "the-secret-word")
+  env.set("DEFAULT_IDENTITY_CLIENT_ID", "d")
+  let _ = ask(azure.SystemAssigned)
+  assert_eq(last().url, "{base}&clientid=d")
+  let _ = ask(azure.ByClientId("c"))
+  assert_eq(last().url, "{base}&clientid=c")
+  pretend.assert_has(ask(azure.ByObjectId("o")), "Invalid: azure: Machine Learning knows identities by their client id")
+  pretend.assert_has(ask(azure.ByResourceId("o")), "Invalid: azure: Machine Learning")
+}
+
+fn test_cloud_shell() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(good)
+  env.set("MSI_ENDPOINT", "http://localhost:50342/oauth2/token")
+  assert_eq(ask(azure.SystemAssigned), "machine")
+  assert_eq([last().method, last().url, last().body], ["POST", "http://localhost:50342/oauth2/token", RESOURCE])
+  assert_eq(pretend.header(last(), "metadata"), "true")
+  pretend.assert_has(ask(azure.ByClientId("c")), "Invalid: azure: Cloud Shell has only one identity")
+}
+
+// ================================================================ Azure Arc
+
+fn arc(home: String) -> String {
+  let m = managed.Machine(azure.SystemAssigned, "{home}/")
+  match m.token(Want("https://vault.azure.net/.default", settings: pretend.quick())) {
+    ok(t) -> t.text
+    err(e) -> "{pretend.kind_of(e)}: {e.message}"
+  }
+}
+
+fn wants(challenge: String) -> fn(http.Sent) -> http.Response! {
+  fn(s) => pretend.header(s, "authorization") == "" ? http.text("").status(401).with_header("WWW-Authenticate", challenge) : good(s)
+}
+
+fn test_azure_arc() -> ! {
+  let home = pretend.clean()
+  env.set("IDENTITY_ENDPOINT", "http://localhost:40342/metadata/identity/oauth2/token")
+  env.set("IMDS_ENDPOINT", "http://localhost:40342")
+  fs.write("{home}/1234.key", "the-key-in-the-file\n")
+  http.fake_with(wants("Basic realm={home}/1234.key"))
+  assert_eq(arc(home), "machine")
+  assert_eq(http.sent()[0].url, "http://localhost:40342/metadata/identity/oauth2/token?api-version=2020-06-01&{RESOURCE}")
+  assert_eq(pretend.header(http.sent()[0], "metadata"), "true")
+  assert_eq(pretend.header(http.sent()[1], "authorization"), "Basic the-key-in-the-file")
+  pretend.assert_has(ask(azure.ByClientId("c")), "Invalid: azure: Azure Arc has only one identity")
+
+  // The usual folder isn't this one.
+  pretend.assert_has(ask(azure.SystemAssigned), "Forbidden: azure: the machine's identity service wants a file to be read that isn't one of Azure Arc's")
+}
+
+// Whoever listens at that port can't have other files read, and sent to it.
+fn test_azure_arc_that_isnt() -> ! {
+  let home = pretend.clean()
+  env.set("IDENTITY_ENDPOINT", "http://127.0.0.1:40342/token")
+  env.set("IMDS_ENDPOINT", "http://127.0.0.1:40342")
+  fs.write("{home}/big.key", "k".repeat(5_000))
+  fs.write("{home}/passwd", "root")
+  for path in ["/etc/passwd", "{home}/passwd", "{home}/../1.key", "{home}/a/../../1.key", "{home}/.key/x", "", "{home}/"] {
+    http.fake_with(wants("Basic realm={path}"))
+    pretend.assert_has(arc(home), "Forbidden: azure: the machine's identity service wants a file")
+    assert_eq(http.sent().len(), 1)
+  }
+  http.fake_with(wants("Bearer x"))
+  pretend.assert_has(arc(home), "Forbidden: ")
+  http.fake_with(wants("Basic realm={home}/big.key"))
+  pretend.assert_has(arc(home), "the program's user has to be in the group himds")
+  http.fake_with(good)
+  pretend.assert_has(arc(home), "Unavailable: azure: the machine's identity service should have asked for a proof")
+  http.fake_with(fn(_s) => http.text("").status(403))
+  pretend.assert_has(arc(home), "Forbidden: ")
+  http.fake_with(fn(_s) => Unavailable("nobody"))
+  pretend.assert_has(arc(home), "Unavailable: azure: the machine's identity service gave no answer")
+
+  // The file's key goes to this computer only.
+  for address in ["http://evil.example/token", "https://127.0.0.1/token", "http://127.0.0.1@evil.example/token"] {
+    env.set("IDENTITY_ENDPOINT", address)
+    pretend.assert_has(arc(home), "Invalid: azure: Azure Arc's identity service is on this computer")
+  }
+}
+
+// ================================================================ addresses and proxies
+
+fn test_addresses_that_arent() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(good)
+  env.set("IDENTITY_HEADER", "x")
+  for address in ["ftp://127.0.0.1/", "127.0.0.1", "http://127.0.0.1/a b"] {
+    env.set("IDENTITY_ENDPOINT", address)
+    pretend.assert_has(ask(azure.SystemAssigned), "Invalid: azure: the address of the machine's identity service isn't one")
+  }
+  assert_eq(http.sent().len(), 0)
+}
+
+// A proxy would see the machine's token: http has no secrets.
+fn test_not_through_a_proxy() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(good)
+  env.set("NO_PROXY", "example.com")
+  env.set("no_proxy", "")
+  pretend.assert_has(ask(azure.SystemAssigned), "NO_PROXY=169.254.169.254")
+  assert_eq(managed.is_here(pretend.quick()), false)
+  assert_eq(http.sent().len(), 0)
+  env.set("NO_PROXY", "*")
+  assert_eq(ask(azure.SystemAssigned), "machine")
+}
+
+// ================================================================ looking for one
+
+fn test_whether_its_azure() -> ! {
+  let _ = pretend.clean()
+  let c = pretend.quick()
+  http.fake_with(fn(_s) => http.text('{"error":"invalid_request"}').status(400))
+  assert_eq(managed.is_here(c), true)
+  assert_eq(pretend.header(http.sent()[0], "metadata"), "")
+  assert_eq(http.sent()[0].url, "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01")
+
+  // Something else at that address: another cloud's service, or a hotel's page.
+  http.fake_with(fn(_s) => http.text("<html>").status(400))
+  assert_eq(managed.is_here(c), false)
+  http.fake_with(fn(_s) => http.text("").status(404))
+  assert_eq(managed.is_here(c), false)
+  http.fake_with(fn(_s) => Unavailable("nobody"))
+  assert_eq(managed.is_here(c), false)
+  env.set("AZURE_POD_IDENTITY_AUTHORITY_HOST", "http://127.0.0.1:40/")
+  http.fake_with(good)
+  let _ = ask(azure.SystemAssigned)
+  pretend.assert_has(last().url, "http://127.0.0.1:40/metadata/identity")
+  env.set("MSI_ENDPOINT", "http://127.0.0.1/")
+  assert_eq(managed.is_here(c), true)
+  assert_eq(managed.has_several(), false)
+}
