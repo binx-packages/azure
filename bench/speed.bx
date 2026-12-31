@@ -1,0 +1,111 @@
+/*
+  speed.bx: the same work as bench/go and bench/rust. Each line is
+  what|who|microseconds each|an answer to compare. See run.sh.
+*/
+
+import azure
+import env
+import time
+
+let BIG = 67_108_864
+
+fn report(what: String, started: Int, count: Int, answer: Int) {
+  let us = (time.now_ns() - started).to_float() / count.to_float() / 1000.0
+  print("{what}|azure|{us.fixed(4)}|{answer}")
+}
+
+fn some_calls(menus: azure.Container, count: Int, done: Channel[Int]) {
+  var n = 0
+  for _ in 0..count {
+    n += size_of(menus) catch _ { 0 }
+  }
+  done.send(n)
+}
+
+fn size_of(menus: azure.Container) -> Int! {
+  menus.blob("small")?.bytes()?.len()
+}
+
+fn main() -> ! {
+  let address = "http://127.0.0.1:{env.get("BENCH_PORT") ?? ""}/montrealshop"
+  let account = azure.connect("AccountName=montrealshop;AccountKey={env.get("BENCH_KEY") ?? ""};BlobEndpoint={address}", azure.Settings())?
+  let with_key = account.blobs().container("menus")
+
+  // An address that opens one blob for an hour.
+  var at = time.now_ns()
+  var n = 0
+  for i in 0..20_000 {
+    n += with_key.blob("carte-{i}.pdf")?.signed_address(azure.grant([azure.CanRead], 3_600).over_http_too())?.contains("sig=") ? 1 : 0
+  }
+  report("an address signed with the key", at, 20_000, n)
+
+  let menus = azure.container_at("{address}/menus?sv=2025-11-05&sr=c&sp=rwl&sig=x", azure.Settings())
+  let _ = size_of(menus)
+  at = time.now_ns()
+  n = 0
+  for _ in 0..5_000 {
+    n += size_of(menus)?
+  }
+  report("a small blob", at, 5_000, n)
+
+  let _ = size_of(with_key)
+  at = time.now_ns()
+  n = 0
+  for _ in 0..5_000 {
+    n += size_of(with_key)?
+  }
+  report("a small blob, signed with the key", at, 5_000, n)
+
+  at = time.now_ns()
+  n = 0
+  for _ in 0..5_000 {
+    let _ = menus.blob("gone")?.bytes() catch NotFound(e) {
+      n += (e.fields["code"] ?? "") == "BlobNotFound" ? 1 : 0
+      "".to_bytes()
+    }
+  }
+  report("a call that fails (404)", at, 5_000, n)
+
+  at = time.now_ns()
+  n = 0
+  for _ in 0..100 {
+    var pages = menus.list()
+    let page = pages.next()
+    match page {
+      some(p) -> n += p.blobs.len() + p.blobs[999].properties.size
+      none -> {}
+    }
+  }
+  report("a list of 1,000 blobs", at, 100, n)
+
+  let done: Channel[Int] = channel(32)
+  at = time.now_ns()
+  for _ in 0..32 {
+    spawn some_calls(menus, 1_000, done)
+  }
+  n = 0
+  for _ in 0..32 {
+    n += done.receive() ?? 0
+  }
+  report("a small blob, 32 at a time", at, 32_000, n)
+
+  // 64 MB in blocks of 8, four at once.
+  let data = "a".repeat(BIG).to_bytes()
+  at = time.now_ns()
+  for _ in 0..5 {
+    let _ = menus.blob("big")?.upload().without_checksum().block_size(8_388_608).at_once(4).send(data)
+  }
+  report("64 MB up, no checksum", at, 5, 5)
+  at = time.now_ns()
+  for _ in 0..5 {
+    let _ = menus.blob("big")?.upload().block_size(8_388_608).at_once(4).send(data)
+  }
+  report("64 MB up, with MD5", at, 5, 5)
+
+  at = time.now_ns()
+  n = 0
+  for _ in 0..5 {
+    n += menus.blob("big")?.download().piece_size(8_388_608).at_once(4).bytes()?.len()
+  }
+  report("64 MB down", at, 5, n)
+}

@@ -1,0 +1,17 @@
+{
+  "name": "azure_bench",
+  "dependencies": {
+    "azure": ".."
+  },
+  "permissions": {
+    "azure": [
+      "network",
+      "files",
+      "environment",
+      "programs"
+    ],
+    "xml": [
+      "files"
+    ]
+  }
+}
