@@ -103,11 +103,9 @@ private fn decoded(text: String) -> String {
   url.decode(text.replace("+", "%20"))
 }
 
-// Several spaces are one, and none at the ends.
+// As the header travels: on one line, with no spaces at its ends. The documentation says
+// that several spaces inside count as one, but Microsoft's own libraries leave them, and
+// so does this.
 private fn one_line(value: String) -> String {
-  var out = value.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim()
-  while out.contains("  ") {
-    out = out.replace("  ", " ")
-  }
-  out
+  value.replace("\r", "").replace("\n", "").trim()
 }

@@ -54,9 +54,9 @@ enum Right {
 }
 
 // The orders that Azure wants the letters in, for each kind of address.
-let FOR_BLOBS = "racwdxyltmeif"
+let FOR_BLOBS = "racwdxyltfmei"
 let FOR_QUEUES = "raup"
-let FOR_ACCOUNTS = "rwdxylacuptfi"
+let FOR_ACCOUNTS = "rwdxylacupfti"
 
 type Grant {
   rights: List[Right] = []

@@ -1,0 +1,136 @@
+// Signatures: Microsoft's published examples, and what its library for Go signs
+// (interop/go), which tests/data/signatures.json has.
+
+import azure
+import fs
+import json
+import storage.{grants, sas}
+import storage.key.{Going}
+import tests.pretend
+import time
+import url
+
+type Asked {
+  method: String
+  path: String
+  query: String
+  headers: Map[String, String]
+  length: Int
+  authorization: String
+}
+
+type Signed {
+  what: String
+  query: String
+}
+
+type Vectors {
+  requests: List[Asked]
+  signatures: List[Signed]
+}
+
+fn vectors() -> Vectors! {
+  let v: Vectors = json.decode(fs.read("tests/data/signatures.json")?)
+  v
+}
+
+// https://learn.microsoft.com/rest/api/storageservices/authorize-with-shared-key
+fn test_the_published_example() -> ! {
+  let going = Going(
+    "GET",
+    "/mycontainer",
+    ["restype=container", "comp=metadata", "timeout=20"],
+    {"x-ms-date": "Fri, 26 Jun 2015 23:39:12 GMT", "x-ms-version": "2015-02-21"},
+    0
+  )
+  let text = "GET\n\n\n\n\n\n\n\n\n\n\n\nx-ms-date:Fri, 26 Jun 2015 23:39:12 GMT\nx-ms-version:2015-02-21\n/myaccount/mycontainer\ncomp:metadata\nrestype:container\ntimeout:20"
+  assert_eq(key.text_to_sign("myaccount", going), text)
+
+  // Names in any letters, values with commas, and one that comes twice.
+  let list = Going("GET", "/mycontainer", ["restype=container", "Comp=list", "include=snapshots", "include=metadata", "include=uncommittedblobs"], {}, 0)
+  assert_eq(key.text_to_sign("myaccount", list), "GET\n\n\n\n\n\n\n\n\n\n\n\n/myaccount/mycontainer\ncomp:list\ninclude:metadata,snapshots,uncommittedblobs\nrestype:container")
+
+  // An empty header counts, and spaces at the ends don't.
+  let spaces = Going("PUT", "/", ["a"], {"x-ms-meta-b": " x  y ", "x-ms-meta-a": "", "content-type": "text/plain"}, 5)
+  assert_eq(key.text_to_sign("a", spaces), "PUT\n\n\n5\n\ntext/plain\n\n\n\n\n\n\nx-ms-meta-a:\nx-ms-meta-b:x  y\n/a/\na:")
+}
+
+fn test_requests_as_microsofts_library_signs_them() -> ! {
+  let k = key.storage_key("montrealshop", pretend.KEY)
+  var seen = 0
+  for r in vectors()?.requests {
+    if r.authorization.starts_with("SharedKey ") {
+      let going = Going(r.method, r.path, r.query == "" ? [] : r.query.split("&"), r.headers, r.length)
+      assert_eq("SharedKey montrealshop:{k.sign(key.text_to_sign("montrealshop", going))}", r.authorization)
+      seen += 1
+    }
+  }
+  assert_eq(seen, 8)
+}
+
+fn sorted(query: String) -> List[String] {
+  var out = url.pairs_in(query).map(fn(p) => "{p.name}={p.value}")
+  out.sort()
+  out
+}
+
+let EVERY = [
+  azure.CanRead,
+  azure.CanAdd,
+  azure.CanCreate,
+  azure.CanWrite,
+  azure.CanDelete,
+  azure.CanDeleteVersions,
+  azure.CanTag,
+  azure.CanMove,
+  azure.CanExecute,
+  azure.CanSetPolicy
+]
+
+fn with(more: List[azure.Right]) -> List[azure.Right] {
+  var out = more
+  out.append(EVERY)
+  out
+}
+
+fn test_addresses_as_microsofts_library_signs_them() -> ! {
+  let k = key.storage_key("montrealshop", pretend.KEY)
+  var c = pretend.quick()
+  let start = time.parse("2026-12-31T01:02:03Z")
+  let blob_grant = azure.grant(with([azure.CanDeleteForever]), 3600).from(start)
+  let everything = blob_grant.only_from("203.0.113.5-203.0.113.20").with_scope("shop").shown_as("application/pdf", "attachment; filename=\"carte.pdf\"").shown_with("no-cache", "gzip", "fr-CA")
+  let whole = azure.grant(with([azure.CanList, azure.CanFindByTags]), 3600).from(start)
+  let blob = sas.Target("/blob/montrealshop/menus/2026/carte été.pdf", "b")
+  let snapshot = sas.Target("/blob/montrealshop/menus/2026/carte été.pdf", "bs", "2026-01-02T03:04:05.0000000Z")
+  let version = sas.Target("/blob/montrealshop/menus/2026/carte été.pdf", "bv", "2026-01-02T03:04:05.0000000Z")
+  let menus = sas.Target("/blob/montrealshop/menus", "c")
+  let d = sas.DelegationKey("oid-1", "tid-1", "2026-12-31T00:00:00Z", "2027-01-05T00:00:00Z", "b", "2025-11-05", k, 0, 0)
+  let account = azure.grant([azure.CanRead, azure.CanWrite, azure.CanDelete, azure.CanDeleteVersions, azure.CanDeleteForever, azure.CanList, azure.CanAdd, azure.CanCreate, azure.CanUpdate, azure.CanProcess, azure.CanTag, azure.CanFindByTags, azure.CanSetPolicy], 3600).from(start).with_scope("shop")
+  let queue = azure.grant([azure.CanProcess, azure.CanUpdate, azure.CanAdd, azure.CanRead], 3600).from(start)
+
+  var seen = 0
+  for v in vectors()?.signatures {
+    for p in url.pairs_in(v.query) {
+      if p.name == "sv" {
+        c.storage_version = p.value
+      }
+    }
+    let mine = match v.what {
+      "blob by key" -> sas.with_key(k, blob, blob_grant.over_http_too(), grants.FOR_BLOBS, c)?
+      "blob by key, everything" -> sas.with_key(k, blob, everything, grants.FOR_BLOBS, c)?
+      "snapshot by key" -> sas.with_key(k, snapshot, blob_grant.over_http_too(), grants.FOR_BLOBS, c)?
+      "version by key" -> sas.with_key(k, version, blob_grant.over_http_too(), grants.FOR_BLOBS, c)?
+      "container by key" -> sas.with_key(k, menus, whole, grants.FOR_BLOBS, c)?
+      "container by policy" -> sas.with_key(k, menus, azure.grant_by_policy("readers"), grants.FOR_BLOBS, c)?
+      "blob by delegation" -> sas.with_delegation(d, blob, everything.with_correlation_id("journal-7"), grants.FOR_BLOBS, c)?
+      "container by delegation" -> sas.with_delegation(d, menus, whole, grants.FOR_BLOBS, c)?
+      "snapshot by delegation" -> sas.with_delegation(d, snapshot, blob_grant.over_http_too(), grants.FOR_BLOBS, c)?
+      "account" -> sas.for_account(k, "b", "sco", account, grants.FOR_ACCOUNTS, c)?
+      "queue by key" -> sas.with_key(k, sas.Target("/queue/montrealshop/commandes"), queue, grants.FOR_QUEUES, c)?
+      _ -> panic("{v.what} isn't tested")
+    }
+    assert_eq(sorted(mine), sorted(v.query))
+    seen += 1
+  }
+  assert_eq(seen, 11)
+}

@@ -1,0 +1,179 @@
+{
+  "requests": [
+    {
+      "method": "PUT",
+      "path": "/menus",
+      "query": "restype=container",
+      "headers": {
+        "user-agent": "azsdk-go-azblob/v1.8.4 (go1.25.4; darwin)",
+        "x-ms-date": "Thu, 31 Dec 2026 08:32:28 GMT",
+        "x-ms-meta-a": "",
+        "x-ms-meta-city": "Laval   QC",
+        "x-ms-version": "2026-12-06"
+      },
+      "length": 0,
+      "authorization": "SharedKey montrealshop:KzcS7gZuUjj6QXzuxeA48XtFzBWoiTa1BYV5KYPPmnM="
+    },
+    {
+      "method": "PUT",
+      "path": "/menus/2026%2Fcarte%20%C3%A9t%C3%A9%20%281%29+$.pdf",
+      "query": "",
+      "headers": {
+        "content-length": "7",
+        "content-type": "application/octet-stream",
+        "if-none-match": "*",
+        "user-agent": "azsdk-go-azblob/v1.8.4 (go1.25.4; darwin)",
+        "x-ms-blob-content-type": "application/pdf",
+        "x-ms-blob-type": "BlockBlob",
+        "x-ms-date": "Thu, 31 Dec 2026 08:32:28 GMT",
+        "x-ms-tags": "city=Laval+QC",
+        "x-ms-version": "2026-12-06"
+      },
+      "length": 7,
+      "authorization": "SharedKey montrealshop:AyCV1GeAaKoFY/hQW1mcw3t+v3IaZ/4bmCzuQVkJRYo="
+    },
+    {
+      "method": "HEAD",
+      "path": "/menus/2026%2Fcarte%20%C3%A9t%C3%A9%20%281%29+$.pdf",
+      "query": "",
+      "headers": {
+        "if-match": "\"0x1\"",
+        "if-modified-since": "Tue, 14 Nov 2023 22:13:20 GMT",
+        "if-unmodified-since": "Fri, 15 Jan 2027 08:00:00 GMT",
+        "user-agent": "azsdk-go-azblob/v1.8.4 (go1.25.4; darwin)",
+        "x-ms-date": "Thu, 31 Dec 2026 08:32:28 GMT",
+        "x-ms-version": "2026-12-06"
+      },
+      "length": 0,
+      "authorization": "SharedKey montrealshop:/DWvNCQ6J99MS4J+OAHNe/scoFwbPT4KnvAJiyUiNSk="
+    },
+    {
+      "method": "PUT",
+      "path": "/menus/2026%2Fcarte%20%C3%A9t%C3%A9%20%281%29+$.pdf",
+      "query": "blockid=YmxvY2stMDAx&comp=block",
+      "headers": {
+        "content-length": "5",
+        "content-type": "application/octet-stream",
+        "user-agent": "azsdk-go-azblob/v1.8.4 (go1.25.4; darwin)",
+        "x-ms-date": "Thu, 31 Dec 2026 08:32:28 GMT",
+        "x-ms-version": "2026-12-06"
+      },
+      "length": 5,
+      "authorization": "SharedKey montrealshop:Ge56FlxqShvh3CtqzFc8+fL3cJqe9OQiLm7OWu1MU/Q="
+    },
+    {
+      "method": "PUT",
+      "path": "/menus/2026%2Fcarte%20%C3%A9t%C3%A9%20%281%29+$.pdf",
+      "query": "comp=blocklist",
+      "headers": {
+        "content-length": "91",
+        "content-type": "application/xml",
+        "user-agent": "azsdk-go-azblob/v1.8.4 (go1.25.4; darwin)",
+        "x-ms-date": "Thu, 31 Dec 2026 08:32:28 GMT",
+        "x-ms-version": "2026-12-06"
+      },
+      "length": 91,
+      "authorization": "SharedKey montrealshop:q+pbGfgG+DImEo/xLj9pp42x+nodDcUPMPIVoYHI8is="
+    },
+    {
+      "method": "GET",
+      "path": "/menus",
+      "query": "comp=list&include=metadata%2Csnapshots&prefix=2026%2F&restype=container",
+      "headers": {
+        "accept": "application/xml",
+        "user-agent": "azsdk-go-azblob/v1.8.4 (go1.25.4; darwin)",
+        "x-ms-date": "Thu, 31 Dec 2026 08:32:28 GMT",
+        "x-ms-version": "2026-12-06"
+      },
+      "length": 0,
+      "authorization": "SharedKey montrealshop:cqfxGxdt5Qs366amHoS/j0QpkWn4Fpt7TjlHfqZldso="
+    },
+    {
+      "method": "DELETE",
+      "path": "/menus/2026%2Fcarte%20%C3%A9t%C3%A9%20%281%29+$.pdf",
+      "query": "",
+      "headers": {
+        "user-agent": "azsdk-go-azblob/v1.8.4 (go1.25.4; darwin)",
+        "x-ms-date": "Thu, 31 Dec 2026 08:32:28 GMT",
+        "x-ms-version": "2026-12-06"
+      },
+      "length": 0,
+      "authorization": "SharedKey montrealshop:4rOYT2k3DBYfJscsTQHf00HPChcLh50lIQHx40AroWc="
+    },
+    {
+      "method": "POST",
+      "path": "/commandes/messages",
+      "query": "messagettl=60",
+      "headers": {
+        "accept": "application/xml",
+        "content-length": "102",
+        "content-type": "application/xml",
+        "user-agent": "azsdk-go-azqueue/v1.0.1 (go1.25.4; darwin)",
+        "x-ms-date": "Thu, 31 Dec 2026 08:32:28 GMT",
+        "x-ms-version": "2024-08-04"
+      },
+      "length": 102,
+      "authorization": "SharedKey montrealshop:SJeQQbwU8eAsxZDcALZr9XollGhkNoMyyWSbEnUra2E="
+    },
+    {
+      "method": "POST",
+      "path": "/",
+      "query": "comp=userdelegationkey&restype=service",
+      "headers": {
+        "accept": "application/xml",
+        "content-length": "130",
+        "content-type": "application/xml",
+        "user-agent": "azsdk-go-azblob/v1.8.4 (go1.25.4; darwin)",
+        "x-ms-version": "2026-12-06"
+      },
+      "length": 130,
+      "authorization": "Bearer x"
+    }
+  ],
+  "signatures": [
+    {
+      "what": "blob by key",
+      "query": "se=2026-12-31T02%3A02%3A03Z&sig=Y6sTy%2BPWjZ%2BKncQ9czqj1LOPHN2m2g3Wq%2F%2BQmp9TtOw%3D&sp=racwdxytmei&spr=https%2Chttp&sr=b&st=2026-12-31T01%3A02%3A03Z&sv=2026-12-06"
+    },
+    {
+      "what": "blob by key, everything",
+      "query": "rscc=no-cache&rscd=attachment%3B+filename%3D%22carte.pdf%22&rsce=gzip&rscl=fr-CA&rsct=application%2Fpdf&se=2026-12-31T02%3A02%3A03Z&ses=shop&sig=6osTuB29Lc1D3tXal0EMaaim6f3BIo%2BCJBuYZ6EVSEY%3D&sip=203.0.113.5-203.0.113.20&sp=racwdxytmei&spr=https&sr=b&st=2026-12-31T01%3A02%3A03Z&sv=2026-12-06"
+    },
+    {
+      "what": "snapshot by key",
+      "query": "se=2026-12-31T02%3A02%3A03Z&sig=7umOSPy0Zqbf%2Bw4yUF8qpkIcDqlaN6m6iWoyRem0SXg%3D&sp=racwdxytmei&spr=https%2Chttp&sr=bs&st=2026-12-31T01%3A02%3A03Z&sv=2026-12-06"
+    },
+    {
+      "what": "version by key",
+      "query": "se=2026-12-31T02%3A02%3A03Z&sig=nxkyKjrIikJ08dZE1ncW9xoiQRCdRndLj%2FKVaybFDE8%3D&sp=racwdxytmei&spr=https%2Chttp&sr=bv&st=2026-12-31T01%3A02%3A03Z&sv=2026-12-06"
+    },
+    {
+      "what": "container by key",
+      "query": "se=2026-12-31T02%3A02%3A03Z&sig=DPyXxe0jREbp95RuuVNU%2BECOSIVYM%2FiDUR%2FAiQFHqaA%3D&sp=racwdxltfmei&spr=https&sr=c&st=2026-12-31T01%3A02%3A03Z&sv=2026-12-06"
+    },
+    {
+      "what": "container by policy",
+      "query": "si=readers&sig=mLYROrhu1LlVrtWmeoiJDQ64J3cJbMOnMQBjZv1foC4%3D&spr=https&sr=c&sv=2026-12-06"
+    },
+    {
+      "what": "blob by delegation",
+      "query": "rscc=no-cache&rscd=attachment%3B+filename%3D%22carte.pdf%22&rsce=gzip&rscl=fr-CA&rsct=application%2Fpdf&scid=journal-7&se=2026-12-31T02%3A02%3A03Z&ses=shop&sig=L8YbZZCsriDtxT8nmM1RDv%2FU0lRD0EEiIfhx40gba7w%3D&sip=203.0.113.5-203.0.113.20&ske=2027-01-05T00%3A00%3A00Z&skoid=oid-1&sks=b&skt=2026-12-31T00%3A00%3A00Z&sktid=tid-1&skv=2025-11-05&sp=racwdxytmei&spr=https&sr=b&st=2026-12-31T01%3A02%3A03Z&sv=2026-12-06"
+    },
+    {
+      "what": "container by delegation",
+      "query": "se=2026-12-31T02%3A02%3A03Z&sig=qw3hipJMedhgZa63aiwsK%2BUNg6Vn45MsHOXkYElbydo%3D&ske=2027-01-05T00%3A00%3A00Z&skoid=oid-1&sks=b&skt=2026-12-31T00%3A00%3A00Z&sktid=tid-1&skv=2025-11-05&sp=racwdxltfmei&spr=https&sr=c&st=2026-12-31T01%3A02%3A03Z&sv=2026-12-06"
+    },
+    {
+      "what": "snapshot by delegation",
+      "query": "se=2026-12-31T02%3A02%3A03Z&sig=gmka4zWkMCmxPusnwR%2B%2BArYtyx%2FgzqitNiPDrFgVd%2FI%3D&ske=2027-01-05T00%3A00%3A00Z&skoid=oid-1&sks=b&skt=2026-12-31T00%3A00%3A00Z&sktid=tid-1&skv=2025-11-05&sp=racwdxytmei&spr=https%2Chttp&sr=bs&st=2026-12-31T01%3A02%3A03Z&sv=2026-12-06"
+    },
+    {
+      "what": "account",
+      "query": "se=2026-12-31T02%3A02%3A03Z&ses=shop&sig=%2FxKI9O0THsBQSjjwD75TUlwM3bAAAiopAP9gIa%2B9yWc%3D&sp=rwdxylacupfti&spr=https&srt=sco&ss=b&st=2026-12-31T01%3A02%3A03Z&sv=2026-12-06"
+    },
+    {
+      "what": "queue by key",
+      "query": "se=2026-12-31T02%3A02%3A03Z&sig=F7l1avDXQaPFhVUG9H7VCoalDapUxUdclc%2FWYno4GLo%3D&sp=raup&spr=https&st=2026-12-31T01%3A02%3A03Z&sv=2025-11-05"
+    }
+  ]
+}
