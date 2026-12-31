@@ -1,0 +1,63 @@
+/*
+  kinds: the choices that are known, as enums, so that the editor offers them.
+*/
+
+// ================================================================ what credentials are
+
+/*
+  The kinds of credentials. The first six are those that `azure.session()` looks for, in
+  this order; their texts are what AZURE_TOKEN_CREDENTIALS takes.
+*/
+enum Kind {
+  Environment = "EnvironmentCredential"
+  WorkloadIdentity = "WorkloadIdentityCredential"
+  ManagedIdentity = "ManagedIdentityCredential"
+  AzureCli = "AzureCLICredential"
+  AzureDeveloperCli = "AzureDeveloperCLICredential"
+  AzurePowerShell = "AzurePowerShellCredential"
+
+  // These are given by the program.
+  Application = "application"
+  Person = "person"
+  GivenToken = "given_token"
+  OwnSource = "own_source"
+  AccountKey = "account_key"
+  SignedAddress = "signed_address"
+  Anonymous = "anonymous"
+
+  // A program of the developer's, which knows who signed in on this computer.
+  fn is_tool(self) -> Bool {
+    self == AzureCli or self == AzureDeveloperCli or self == AzurePowerShell
+  }
+}
+
+// Where `azure.session()` looks, in this order.
+let USUAL = [Environment, WorkloadIdentity, ManagedIdentity, AzureCli, AzureDeveloperCli, AzurePowerShell]
+
+// Which identity of the machine, when it can have several.
+enum Identity {
+  // The machine's own.
+  SystemAssigned
+
+  // One that was assigned to it: by the client id, the object (principal) id, or the
+  // whole name of the resource, "/subscriptions/.../userAssignedIdentities/shop".
+  ByClientId(id: String)
+  ByObjectId(id: String)
+  ByResourceId(id: String)
+}
+
+// ================================================================ calls
+
+enum Method {
+  Get = "GET"
+  Head = "HEAD"
+  Post = "POST"
+  Put = "PUT"
+  Patch = "PATCH"
+  Delete = "DELETE"
+
+  // Whether doing it twice is doing it once, by HTTP's own rules.
+  fn is_repeatable(self) -> Bool {
+    self != Post and self != Patch
+  }
+}

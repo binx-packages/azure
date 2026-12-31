@@ -1,0 +1,176 @@
+/*
+  addresses: which server gets a secret, and paths made of names from outside.
+
+  A server's name is compared letter by letter with what is allowed, in the same text
+  that the request then uses. Two readers can disagree about which server
+  https://shop.vault.azure.net\@evil.example is, so what isn't a plain name is refused.
+*/
+
+import url
+
+// ================================================================ servers
+
+/*
+  The server of an address that may get secrets: "shop.vault.azure.net", or with a port,
+  "vault.example.qc.ca:8443". Invalid for anything but https:// and a plain name, except
+  http:// on this computer.
+*/
+fn server_of(address: String, what: String) -> String! {
+  let secure = address.starts_with("https://")
+  if not secure and not (address.starts_with("http://") and is_here(address)) {
+    return Invalid("azure: {what} doesn't begin with https://")
+  }
+  let server = authority(address)
+  for i in 0..server.len() {
+    let b = server.byte(i)
+    let fine = is_letter_or_digit(b) or b == 45 or b == 46 or b == 58 or b == 91 or b == 93
+    if not fine {
+      return Invalid("azure: {what} has a server with something strange in its name")
+    }
+  }
+  if server == "" {
+    return Invalid("azure: {what} has no server")
+  }
+  if has_blank(address) {
+    return Invalid("azure: {what} has a space or a line break in it")
+  }
+  server.lower()
+}
+
+// Whether an address is on this computer, where nobody is on the way.
+fn is_here(address: String) -> Bool {
+  let server = authority(address)
+  if server.contains("@") {
+    return false
+  }
+  let name = if server.starts_with("[") { server.slice(0, (server.find("]") ?? 0) + 1) } else { server.split(":")[0] }
+  name == "localhost" or name == "127.0.0.1" or name == "[::1]"
+}
+
+// What is between // and the next /.
+private fn authority(address: String) -> String {
+  let from = (address.find("://") ?? -3) + 3
+  let rest = address.slice(from, address.len())
+  rest.slice(0, rest.find_any(["/", "?", "#"]) ?? rest.len())
+}
+
+// `https://shop.vault.azure.net` of a whole address: what decides who gets it.
+fn origin_of(address: String) -> String {
+  let from = address.find("://") ?? 0
+  "{address.slice(0, from)}://{authority(address)}".lower()
+}
+
+// What comes after the server: "/subscriptions?api-version=1", "" for nothing.
+fn after_server(address: String) -> String {
+  let from = (address.find("://") ?? -3) + 3
+  let rest = address.slice(from, address.len())
+  rest.slice(rest.find_any(["/", "?", "#"]) ?? rest.len(), rest.len())
+}
+
+fn without_slash(address: String) -> String {
+  address.ends_with("/") ? address.slice(0, address.len() - 1) : address
+}
+
+// ================================================================ names
+
+fn is_letter_or_digit(b: Int) -> Bool {
+  b >= 97 and b <= 122 or b >= 65 and b <= 90 or b >= 48 and b <= 57
+}
+
+fn has_blank(text: String) -> Bool {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b <= 32 or b == 127 or b == 92 {
+      return true
+    }
+  }
+  false
+}
+
+/*
+  A tenant, for the path of an address: an id, a domain, or "organizations". The same
+  goes for the ids of applications.
+*/
+fn check_id(text: String, what: String) -> ! {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if not (is_letter_or_digit(b) or b == 45 or b == 46) {
+      return Invalid("azure: {what} has only letters, digits, points and hyphens")
+    }
+  }
+  if text == "" or text.starts_with(".") or text.contains("..") {
+    return Invalid("azure: {what} is missing, or isn't one")
+  }
+}
+
+/*
+  The name of a storage account, a container, a queue or a vault: small letters and
+  digits, and hyphens between them where they're allowed.
+*/
+fn check_name(name: String, what: String, least: Int, most: Int, hyphens: Bool) -> ! {
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    let fine = b >= 97 and b <= 122 or b >= 48 and b <= 57 or hyphens and b == 45
+    if not fine {
+      return Invalid("azure: {what} has only small letters and digits{hyphens ? ", and hyphens between them" : ""}")
+    }
+  }
+  if name.len() < least or name.len() > most or name.starts_with("-") or name.ends_with("-") or name.contains("--") {
+    return Invalid("azure: {what} has {least} to {most} letters, and begins and ends with a letter or digit")
+  }
+}
+
+// ================================================================ paths
+
+/*
+  A path with names in it:
+
+    path('/subscriptions/{id}/resourceGroups/{group}', {"id": id, "group": "shop montréal"})
+    path('/{+scope}/providers/Microsoft.Authorization/roleAssignments', {"scope": scope})
+
+  Each name becomes one part of the path, whatever is in it: / is written %2F. With a +,
+  the / stay, for the whole names of resources. A name that's empty, `.` or `..` is
+  Invalid: it would lead to something else than what was meant.
+*/
+fn path(template: String, names: Map[String, String]) -> String! {
+  var out: List[String] = []
+  var at = 0
+  while at < template.len() {
+    let open = template.find("\{", at) ?? template.len()
+    out.push(template.slice(at, open))
+    if open == template.len() {
+      break
+    }
+    let close = template.find("\}", open) ?? -1
+    if close < 0 {
+      return Invalid("azure: the path {template} has a \{ without its \}")
+    }
+
+    let word = template.slice(open + 1, close)
+    let whole = word.starts_with("+")
+    let name = whole ? word.slice(1, word.len()) : word
+    let value = names[name] ?? ""
+    out.push(whole ? several(name, value)? : one(name, value)?)
+    at = close + 1
+  }
+  out.join("")
+}
+
+// The whole name of a resource begins with a / that the template has already.
+private fn several(name: String, value: String) -> String! {
+  var out: List[String] = []
+  for p in (value.starts_with("/") ? value.slice(1, value.len()) : value).split("/") {
+    out.push(one(name, p)?)
+  }
+  out.join("/")
+}
+
+private fn one(name: String, value: String) -> String! {
+  if value == "" {
+    return Invalid("azure: {name} is missing, or empty", {name: "is missing"})
+  }
+  if value == "." or value == ".." {
+    return Invalid("azure: {name} can't be {value}", {name: "can't be {value}"})
+  }
+  url.encode(value)
+}

@@ -1,0 +1,284 @@
+/*
+  problems: an answer that says it went wrong, as a failure that a program can match on.
+
+    kind                 Azure's status, and some of its codes
+    Unauthorized         401, AuthenticationFailed, invalid_client, invalid_grant...
+    Forbidden            403
+    NotFound             404, 410
+    Conflict             409, 412 (BlobAlreadyExists, ConditionNotMet, LeaseIdMissing...)
+    Invalid              the other 4xx
+    Unavailable          408, 429, 5xx, no answer
+    Failed               anything else
+
+  The fields of the failure:
+    status              404
+    code                Azure's word, "BlobNotFound" (`azure.code(e)`)
+    inner               a more exact one, when there is
+    target              which parameter it's about
+    aadsts              the number of a sign-in that failed, "7000215"
+    request_id          for Microsoft's support
+    client_request_id   the same, as this program called it
+    retry_ms            how long to wait, when Azure says
+*/
+
+import http
+import jsonvalue
+import retry
+import xml
+
+// The most of a text from outside that goes in a message or a field.
+let LONGEST = 1_000
+
+// ================================================================ an answer that isn't good
+
+// What an answer says about what went wrong.
+private type Said {
+  code: String = ""
+  message: String = ""
+  fields: Map[String, String] = {}
+}
+
+/*
+  The failure of an answer whose status isn't good. `what` begins the message: "blobs".
+  Words in `secrets` never get into it.
+*/
+fn of(what: String, r: http.Response, secrets: List[String]) -> Error {
+  var said = read(r.body)
+  if said.code == "" {
+    // An answer without a body, to HEAD.
+    said.code = r.header_of("x-ms-error-code") ?? ""
+  }
+
+  var fields = said.fields
+  fields["status"] = "{r.code}"
+  if said.code != "" {
+    fields["code"] = said.code
+  }
+  for pair in [["x-ms-request-id", "request_id"], ["x-ms-client-request-id", "client_request_id"]] {
+    match r.header_of(pair[0]) {
+      some(id) -> fields[pair[1]] = id
+      none -> {}
+    }
+  }
+  match wait_of(r) {
+    some(ms) -> fields["retry_ms"] = "{ms}"
+    none -> {}
+  }
+  for name in fields.keys() {
+    fields[name] = cut(clean(fields[name] ?? "", secrets))
+  }
+
+  let why = said.message == "" ? "status {r.code}" : cut(clean(said.message, secrets))
+  let word = said.code == "" ? "" : " [{cut(clean(said.code, secrets))}]"
+  make(said.code, r.code, "azure: {what}: {why}{word}", fields)
+}
+
+// How long Azure asks to wait: in milliseconds in two headers of its own, in seconds or
+// as a date in HTTP's.
+private fn wait_of(r: http.Response) -> Int? {
+  for name in ["retry-after-ms", "x-ms-retry-after-ms"] {
+    let ms = (r.header_of(name) ?? "").to_int() ?? -1
+    if ms >= 0 {
+      return ms
+    }
+  }
+  retry.wait_of(r.header_of("retry-after") ?? "")
+}
+
+// The failure of a request that got no answer, or one that can't be used: its kind stays.
+fn no_answer(what: String, e: Error, secrets: List[String]) -> Error {
+  var out = e
+  out.message = "azure: {what} gave no answer to use: {cut(clean(e.message, secrets))}"
+  out
+}
+
+// The failure for a code and a status.
+fn make(code: String, status: Int, message: String, fields: Map[String, String]) -> Error {
+  // "try again later" belongs to what can work later.
+  var others = fields
+  let _ = others.remove("retry_ms")
+
+  match code {
+    "AuthenticationFailed", "NoAuthenticationInformation", "InvalidAuthenticationInfo" -> return Unauthorized(message, others)
+    "invalid_client", "invalid_grant", "unauthorized_client", "interaction_required", "consent_required", "login_required" -> return Unauthorized(message, others)
+    "temporarily_unavailable" -> return Unavailable(message, fields)
+    _ -> {}
+  }
+  match status {
+    401 -> Unauthorized(message, others)
+    403 -> Forbidden(message, others)
+    404, 410 -> NotFound(message, others)
+    409, 412 -> Conflict(message, others)
+    408, 429 -> Unavailable(message, fields)
+    501, 505 -> Failed(message, others)
+    _ -> {
+      if status >= 500 {
+        Unavailable(message, fields)
+      } else if status >= 400 {
+        Invalid(message, others)
+      } else {
+        Failed(message, others)
+      }
+    }
+  }
+}
+
+// ================================================================ reading what it says
+
+/*
+  Azure's errors come in a few forms:
+
+    {"error": {"code": "SecretNotFound", "message": "...", "innererror": {"code": "..."}}}
+    {"code": "...", "message": "..."}                       some older services
+    {"error": "invalid_client", "error_description": "AADSTS7000215: ...", "error_codes": [...]}
+    <Error><Code>BlobNotFound</Code><Message>...</Message></Error>            Storage
+
+  And anything else: HTML from a proxy, or nothing.
+*/
+private fn read(body: String) -> Said {
+  let start = body.slice(0, body.len() < 100 ? body.len() : 100).trim_start()
+  if start.starts_with("<") or start.starts_with("\u{feff}") {
+    return read_xml(body)
+  }
+  let tree = jsonvalue.parse_with(body, jsonvalue.Options(max_depth: 50, max_size: 1_048_576)) catch _ {
+    return Said()
+  }
+  of_tree(tree)
+}
+
+// What the JSON of a failure says, whole or only the inside of "error".
+private fn of_tree(tree: jsonvalue.Value) -> Said {
+  let e = tree.get("error") ?? tree
+  match e.as_string() {
+    some(code) -> {
+      var said = Said(code, first_line(text(tree, "error_description")))
+      match (tree.get("error_codes") ?? jsonvalue.empty_object()).at(0) {
+        some(n) -> said.fields["aadsts"] = n.number_text() ?? ""
+        none -> {}
+      }
+      match tree.get("suberror") {
+        some(_) -> said.fields["inner"] = text(tree, "suberror")
+        none -> {}
+      }
+      return said
+    }
+    none -> {}
+  }
+
+  var said = Said(text(e, "code"), text(e, "message"))
+  let target = text(e, "target")
+  if target != "" {
+    said.fields["target"] = target
+  }
+
+  // The most exact word is the deepest.
+  var inner = e.get("innererror")
+  for _ in 0..5 {
+    match inner {
+      some(i) -> {
+        if text(i, "code") != "" {
+          said.fields["inner"] = text(i, "code")
+        }
+        inner = i.get("innererror")
+      }
+      none -> break
+    }
+  }
+  if said.message == "" {
+    said.message = text((e.get("details") ?? jsonvalue.empty_object()).at(0) ?? e, "message")
+  }
+  said
+}
+
+private fn read_xml(body: String) -> Said {
+  let options = xml.Options(max_depth: 10, max_size: 1_048_576, max_token_size: 100_000)
+  let whole = xml.parse_bytes(body.to_bytes(), options) catch _ {
+    return Said()
+  }
+  let root = whole.root
+  if root.name.local.lower() != "error" {
+    return Said()
+  }
+
+  // Storage writes the time and its id again after the message, on lines of their own.
+  var said = Said(root.value("Code") ?? "", first_line(root.value("Message") ?? ""))
+  for pair in [["QueryParameterName", "target"], ["HeaderName", "target"], ["AuthenticationErrorDetail", "inner"], ["Reason", "inner"]] {
+    match root.value(pair[0]) {
+      some(value) -> said.fields[pair[1]] = value
+      none -> {}
+    }
+  }
+  said
+}
+
+// The failure of work that Azure did meanwhile, from the "error" in its answer.
+fn of_work(what: String, e: jsonvalue.Value, state: String, address: String) -> Error {
+  let said = of_tree(e)
+  var fields: Map[String, String] = {}
+  for name in said.fields.keys() {
+    fields[name] = cut(said.fields[name] ?? "")
+  }
+  fields["code"] = cut(said.code)
+  fields["state"] = cut(state)
+  fields["operation"] = address
+  let why = said.message == "" ? state : said.message
+  Failed("azure: {what}: the work failed: {cut(why)} [{cut(said.code)}]", fields)
+}
+
+fn text(tree: jsonvalue.Value, name: String) -> String {
+  (tree.get(name) ?? jsonvalue.string("")).as_string() ?? ""
+}
+
+private fn first_line(text: String) -> String {
+  let whole = text.trim_start()
+  whole.slice(0, whole.find_any(["\r", "\n"]) ?? whole.len())
+}
+
+// ================================================================ texts for messages
+
+// `text` without these secrets: an answer can repeat what it was sent, and messages go
+// to logs. One of three letters isn't a secret, and would make holes in every word.
+fn clean(text: String, secrets: List[String]) -> String {
+  var out = text
+  for s in secrets {
+    if s.len() > 3 {
+      out = out.replace(s, "[hidden]")
+    }
+  }
+  out
+}
+
+// A text from outside on one line, and not longer than LONGEST.
+fn cut(text: String) -> String {
+  let line = text.replace("\r", " ").replace("\n", " ")
+  if line.len() <= LONGEST {
+    return line
+  }
+  var end = LONGEST
+  while line.byte(end) >= 128 and line.byte(end) < 192 {
+    end -= 1
+  }
+  "{line.slice(0, end)}..."
+}
+
+// ================================================================ credentials that aren't there
+
+// These credentials aren't set up here: `azure.session()` looks for the next ones.
+fn not_here(message: String) -> Error {
+  Unauthorized("azure: {message}", {"credentials": "none"})
+}
+
+fn is_not_here(e: Error) -> Bool {
+  (e.fields["credentials"] ?? "") == "none"
+}
+
+/*
+  Whether a person has to sign in again: the refresh token has expired or was taken back,
+  or the organization wants more (a second factor, say). For the tools: `az login`.
+*/
+fn needs_login(e: Error) -> Bool {
+  match e.fields["code"] ?? "" {
+    "invalid_grant", "interaction_required", "consent_required", "login_required" -> true
+    _ -> (e.fields["login"] ?? "") == "yes"
+  }
+}

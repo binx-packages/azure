@@ -1,0 +1,125 @@
+/*
+  settings: everything that can be set.
+*/
+
+import core.clouds.{Cloud, Endpoints}
+import core.kinds.{Identity, Kind}
+
+/*
+  The settings of a session. Everything can be left out:
+
+    azure.session_with(azure.Settings(cloud: azure.ChinaCloud, tries: 6))
+*/
+type Settings {
+  // Which of Microsoft's clouds, and where a cloud of your own has its servers.
+  cloud: Cloud = clouds.PublicCloud
+  own_cloud: Endpoints? = none
+
+  // ---------------------------------------------------------------- credentials
+
+  // Where `azure.session()` looks for credentials, in this order. Empty: what
+  // AZURE_TOKEN_CREDENTIALS says ("prod", "dev" or one name), or everywhere.
+  credentials: List[Kind] = []
+
+  // The tenant, for credentials that don't say it, and other tenants that tokens may be
+  // asked for when a vault says it's in one of them. ["*"]: any.
+  tenant: String = ""
+  other_tenants: List[String] = []
+
+  // The machine's own identity, or one that was assigned to it.
+  identity: Identity = kinds.SystemAssigned
+
+  // The subscription for `az`, by name or id. "": the one that is chosen there.
+  subscription: String = ""
+
+  // Sends the whole certificate with each question for a token, for applications that
+  // trust a name and an issuer instead of one certificate.
+  send_certificate: Bool = false
+
+  // Says that this program understands when a service takes a token back before its end
+  // (continuous access evaluation). Tokens then live about a day instead of an hour.
+  continuous_access: Bool = false
+
+  // Gets each new refresh token of a person's session, to keep it for the next time the
+  // program runs. Keep it like a password.
+  on_refresh_token: (fn(String) -> !)? = none
+
+  // ---------------------------------------------------------------- calls
+
+  // The most for one try of a call, and for connecting.
+  timeout_ms: Int = 60_000
+  connect_timeout_ms: Int = 10_000
+
+  // How many tries in all, the pause after the first (then twice as long each time),
+  // the longest pause, and the most for all of them together (0: no limit).
+  tries: Int = 5
+  first_pause_ms: Int = 500
+  longest_pause_ms: Int = 30_000
+  all_tries_ms: Int = 180_000
+
+  // The longest wait to accept when Azure says when to come back.
+  patience_ms: Int = 60_000
+
+  // What Azure sees as the program's name, "montreal-shop/1.4".
+  agent: String = ""
+
+  // The largest answer that is kept in memory.
+  max_answer: Int = 67_108_864
+
+  // ---------------------------------------------------------------- tokens
+
+  // How long before its end a token is renewed, at most a quarter of its life. One that
+  // lives more than two hours is renewed at half of its life.
+  refresh_before_seconds: Int = 300
+
+  // The most for one request for a token.
+  token_timeout_ms: Int = 15_000
+
+  // The most for getting a token in all, with every request it takes.
+  token_limit_ms: Int = 100_000
+
+  // After a token that couldn't be had, the time to the next try. Until then, everybody
+  // gets the same failure.
+  token_rest_ms: Int = 1_000
+
+  // The largest certificate, token file, and answer with a token.
+  max_token_answer: Int = 1_048_576
+
+  // How many different tokens (services, tenants) are kept at once.
+  max_tokens: Int = 1_000
+
+  // How long to look for a virtual machine's identity service, on a machine that may not
+  // be Azure's, and how many times to ask it: it can be away for 70 seconds.
+  machine_timeout_ms: Int = 1_000
+  machine_tries: Int = 8
+
+  // The most for `az`, `azd` and PowerShell: they take some seconds.
+  tool_timeout_ms: Int = 20_000
+
+  // How long a person has to sign in on another device.
+  device_limit_ms: Int = 900_000
+
+  // ---------------------------------------------------------------- services
+
+  // The version of Storage's and of Key Vault's interface.
+  storage_version: String = "2025-11-05"
+  vault_version: String = "7.6"
+
+  // The longest life of a signed address that this program makes, in seconds: 7 days.
+  // Whoever has the address has what it opens. 0: no limit.
+  longest_grant_seconds: Int = 604_800
+
+  // ---------------------------------------------------------------- connections
+
+  // A file with your own certificate authority, "" for the system's.
+  ca_file: String = ""
+
+  // A client certificate and its key (files), for a proxy that asks for one.
+  certificate: String = ""
+  certificate_key: String = ""
+
+  // Where the servers of the cloud are.
+  fn endpoints(self) -> Endpoints {
+    self.own_cloud ?? self.cloud.endpoints()
+  }
+}

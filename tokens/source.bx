@@ -1,0 +1,54 @@
+/*
+  source: where tokens come from. Each kind of credentials is one, and you can write
+  your own.
+*/
+
+import core.settings.{Settings}
+import tokens.token.{Token}
+
+// Which token is wanted.
+type Want {
+  // What for, as Microsoft Entra calls it: "https://vault.azure.net/.default". Several
+  // have a space between.
+  scope: String
+
+  // Another tenant than the credentials' own, "" for theirs.
+  tenant: String = ""
+
+  // What a service wants to see in the token (continuous access evaluation), as JSON.
+  claims: String = ""
+  settings: Settings
+
+  // What the kept tokens are told apart by.
+  fn key(self) -> String {
+    "{self.tenant} {self.scope}"
+  }
+
+  // The service's own name, "https://vault.azure.net", for who doesn't know scopes.
+  fn resource(self) -> String {
+    let end = "/.default"
+    self.scope.ends_with(end) ? self.scope.slice(0, self.scope.len() - end.len()) : self.scope
+  }
+}
+
+/*
+  A place that gives tokens. For one of your own, `token` is enough:
+
+    type FromVault implements azure.Source {
+      address: String
+
+      fn token(self, want: azure.Want) -> azure.Token! {
+        ...
+      }
+    }
+
+  It's called when a new token is needed, not for each request, and in a process of its
+  own.
+*/
+interface Source {
+  fn token(self, want: Want) -> Token!
+
+  // The session that uses it was closed: for a source with a process of its own.
+  fn close(self) {
+  }
+}

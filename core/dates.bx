@@ -1,0 +1,43 @@
+/*
+  dates: times as Azure writes them.
+*/
+
+import time
+
+// "Fri, 26 Jun 2015 23:39:12 GMT", for headers.
+fn header(t: time.Time) -> String {
+  t.utc().format("ddd, DD MMM YYYY HH:mm:ss [GMT]")
+}
+
+// "2026-12-31T15:00:00Z", in whole seconds, for signed addresses.
+fn second(t: time.Time) -> String {
+  t.utc().format("YYYY-MM-DDTHH:mm:ss[Z]")
+}
+
+// The same when there is one, "" otherwise.
+fn second_or_none(t: time.Time?) -> String {
+  match t {
+    some(t) -> second(t)
+    none -> ""
+  }
+}
+
+// A time from an answer, in either form, `none` when it isn't one.
+fn read(text: String) -> time.Time? {
+  if text == "" {
+    return none
+  }
+  let t: time.Time? = (text.contains("T") and not text.contains(",") ? time.parse(text) : time.parse_format(text, "ddd, DD MMM YYYY HH:mm:ss [GMT]")) catch _ { none }
+  t
+}
+
+// Seconds since 1970, as Key Vault has them.
+fn from_seconds(seconds: Int?) -> time.Time? {
+  match seconds {
+    some(n) -> {
+      let t: time.Time? = time.parse_unix(n) catch _ { none }
+      t
+    }
+    none -> none
+  }
+}

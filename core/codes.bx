@@ -1,0 +1,115 @@
+/*
+  codes: what Azure's services call their failures, for `azure.code(e)`.
+
+    blob.upload(data) catch Conflict(e) {
+      match azure.code(e) {
+        some(azure.LeaseIdMissing) -> ...
+      }
+    }
+*/
+
+enum Code {
+  // ---------------------------------------------------------------- Storage
+  AccountBeingCreated
+  AccountIsDisabled
+  AuthenticationFailed
+  AuthorizationFailure
+  AuthorizationPermissionMismatch
+  AuthorizationProtocolMismatch
+  AuthorizationSourceIPMismatch
+  ConditionNotMet
+  InsufficientAccountPermissions
+  InternalError
+  InvalidAuthenticationInfo
+  InvalidHeaderValue
+  InvalidInput
+  InvalidMetadata
+  InvalidQueryParameterValue
+  InvalidRange
+  InvalidResourceName
+  InvalidUri
+  Md5Mismatch
+  MetadataTooLarge
+  OperationTimedOut
+  OutOfRangeInput
+  PublicAccessNotPermitted
+  RequestBodyTooLarge
+  ResourceNotFound
+  ServerBusy
+  UnsupportedHeader
+
+  // ---------------------------------------------------------------- blobs
+  AppendPositionConditionNotMet
+  BlobAlreadyExists
+  BlobArchived
+  BlobBeingRehydrated
+  BlobImmutableDueToPolicy
+  BlobNotFound
+  BlobTierInadequateForContentLength
+  BlockCountExceedsLimit
+  CannotVerifyCopySource
+  ContainerAlreadyExists
+  ContainerBeingDeleted
+  ContainerNotFound
+  CopyIdMismatch
+  InvalidBlobTier
+  InvalidBlobType
+  InvalidBlockId
+  InvalidBlockList
+  InvalidPageRange
+  LeaseAlreadyBroken
+  LeaseAlreadyPresent
+  LeaseIdMismatchWithBlobOperation
+  LeaseIdMismatchWithContainerOperation
+  LeaseIdMismatchWithLeaseOperation
+  LeaseIdMissing
+  LeaseIsBrokenAndCannotBeRenewed
+  LeaseLost
+  LeaseNotPresentWithBlobOperation
+  LeaseNotPresentWithLeaseOperation
+  MaxBlobSizeConditionNotMet
+  NoPendingCopyOperation
+  PendingCopyOperation
+  SnapshotsPresent
+  TargetConditionNotMet
+  UnauthorizedBlobOverwrite
+
+  // ---------------------------------------------------------------- queues
+  InvalidMarker
+  MessageNotFound
+  MessageTooLarge
+  PopReceiptMismatch
+  QueueAlreadyExists
+  QueueBeingDeleted
+  QueueDisabled
+  QueueNotEmpty
+  QueueNotFound
+
+  // ---------------------------------------------------------------- Key Vault, Resource Manager
+  AuthorizationFailed
+  BadParameter
+  InvalidAuthenticationTokenTenant
+  ObjectIsBeingDeleted
+  ObjectIsBeingRecovered
+  ObjectIsDeletedButRecoverable
+  ResourceGroupNotFound
+  SecretDisabled
+  SecretNotFound
+  SubscriptionNotFound
+  Throttled
+}
+
+/*
+  Azure's own word for a failure. `none` when it isn't in this list, or doesn't come from
+  Azure: `e.fields["code"]` has the word in any case. A more exact word wins, since Key
+  Vault says Conflict or Forbidden outside, and why inside.
+*/
+fn code(e: Error) -> Code? {
+  let inner: Code? = Code.from(e.fields["inner"] ?? "") catch _ { none }
+  match inner {
+    some(c) -> return c
+    none -> {}
+  }
+  let known: Code? = Code.from(e.fields["code"] ?? "") catch _ { none }
+  known
+}

@@ -1,0 +1,163 @@
+/*
+  clouds: Microsoft's clouds, which are apart from each other, and the services in them:
+  what a token for each is called, and which servers may get it.
+*/
+
+import core.addresses
+
+/*
+  Where the servers of a cloud are. For the three that everybody can use there is `Cloud`;
+  this one is for a cloud of your own (Azure Stack Hub) or one that isn't listed.
+*/
+type Endpoints {
+  // Where programs and people sign in, "https://login.microsoftonline.com".
+  authority: String
+
+  // What the names of storage accounts end with, "core.windows.net".
+  storage: String = ""
+
+  // What the names of vaults end with, "vault.azure.net".
+  vault: String = ""
+
+  // Where resources are managed, "https://management.azure.com".
+  management: String = ""
+}
+
+enum Cloud {
+  PublicCloud = "public"
+  UsGovernment = "us-government"
+  ChinaCloud = "china"
+
+  fn endpoints(self) -> Endpoints {
+    match self {
+      PublicCloud -> Endpoints("https://login.microsoftonline.com", "core.windows.net", "vault.azure.net", "https://management.azure.com")
+      UsGovernment -> Endpoints("https://login.microsoftonline.us", "core.usgovcloudapi.net", "vault.usgovcloudapi.net", "https://management.usgovcloudapi.net")
+      ChinaCloud -> Endpoints("https://login.chinacloudapi.cn", "core.chinacloudapi.cn", "vault.azure.cn", "https://management.chinacloudapi.cn")
+    }
+  }
+}
+
+/*
+  Azure's services, for `session.service(azure.ResourceManager)` and
+  `session.token(azure.SqlDatabase)`.
+*/
+enum Api {
+  // Blobs, queues, files and tables. The blobs and queues have clients of their own:
+  // `session.blobs("montrealshop")`.
+  StorageData
+  KeyVault
+  ManagedHsm
+  ResourceManager
+  MicrosoftGraph
+
+  // Service Bus and Event Hubs.
+  ServiceBus
+  AppConfiguration
+
+  // Tokens for these two go to the database as its password.
+  SqlDatabase
+  OpenSourceDatabase
+  CognitiveServices
+  SearchService
+  LogAnalytics
+  MonitorIngestion
+
+  // Any other, by the address in its documentation: "https://eventgrid.azure.net", or
+  // "api://orders" for an API of yours.
+  OwnApi(audience: String)
+}
+
+// What is known of a service in one cloud.
+type Place {
+  // What a token for it is asked for, "https://storage.azure.com".
+  audience: String
+
+  // Its address, "" when each resource has its own.
+  address: String = ""
+
+  // What the names of its servers end with. A token for it goes nowhere else.
+  servers: List[String] = []
+}
+
+// One of three, for the cloud.
+private fn pick(cloud: Cloud, everywhere: String, government: String, china: String) -> String {
+  match cloud {
+    PublicCloud -> everywhere
+    UsGovernment -> government
+    ChinaCloud -> china
+  }
+}
+
+fn place(api: Api, cloud: Cloud, own: Endpoints?) -> Place! {
+  let e = own ?? cloud.endpoints()
+  let elsewhere = match own {
+    some(_) -> true
+    none -> false
+  }
+
+  match api {
+    StorageData -> return Place("https://storage.azure.com", "", [e.storage])
+    KeyVault -> return Place("https://{e.vault}", "", [e.vault])
+    ResourceManager -> return Place(e.management, e.management, [server(e.management)])
+    OwnApi(audience) -> return Place(checked(audience)?)
+    _ -> {}
+  }
+  if elsewhere {
+    return Invalid("azure: this service isn't known in a cloud of your own: say azure.OwnApi(\"https://...\"), with the address in its documentation")
+  }
+
+  match api {
+    ManagedHsm -> {
+      let name = pick(cloud, "managedhsm.azure.net", "managedhsm.usgovcloudapi.net", "managedhsm.azure.cn")
+      Place("https://{name}", "", [name])
+    }
+    MicrosoftGraph -> alone(pick(cloud, "graph.microsoft.com", "graph.microsoft.us", "microsoftgraph.chinacloudapi.cn"))
+    ServiceBus -> Place("https://servicebus.azure.net", "", [pick(cloud, "servicebus.windows.net", "servicebus.usgovcloudapi.net", "servicebus.chinacloudapi.cn")])
+    AppConfiguration -> {
+      let name = pick(cloud, "azconfig.io", "azconfig.azure.us", "azconfig.azure.cn")
+      Place("https://{name}", "", [name])
+    }
+    SqlDatabase -> {
+      let name = pick(cloud, "database.windows.net", "database.usgovcloudapi.net", "database.chinacloudapi.cn")
+      Place("https://{name}", "", [name])
+    }
+    OpenSourceDatabase -> Place("https://{pick(cloud, "ossrdbms-aad.database.windows.net", "ossrdbms-aad.database.usgovcloudapi.net", "ossrdbms-aad.database.chinacloudapi.cn")}")
+    CognitiveServices -> {
+      let name = pick(cloud, "cognitiveservices.azure.com", "cognitiveservices.azure.us", "cognitiveservices.azure.cn")
+      Place("https://{name}", "", [name, pick(cloud, "openai.azure.com", "openai.azure.us", "openai.azure.cn")])
+    }
+    SearchService -> Place("https://{pick(cloud, "search.azure.com", "search.azure.us", "search.azure.cn")}", "", [pick(cloud, "search.windows.net", "search.azure.us", "search.azure.cn")])
+    LogAnalytics -> alone(pick(cloud, "api.loganalytics.io", "api.loganalytics.us", "api.loganalytics.azure.cn"))
+    _ -> {
+      let name = pick(cloud, "monitor.azure.com", "monitor.azure.us", "monitor.azure.cn")
+      Place("https://{name}", "", [name])
+    }
+  }
+}
+
+// A service with one address for everybody.
+private fn alone(name: String) -> Place {
+  Place("https://{name}", "https://{name}", [name])
+}
+
+private fn server(address: String) -> String {
+  address.replace("https://", "")
+}
+
+// An audience is an address or the id of an application, and goes in a request.
+private fn checked(audience: String) -> String! {
+  if audience == "" or addresses.has_blank(audience) {
+    return Invalid("azure: an API is the address in its documentation, like https://eventgrid.azure.net or api://orders")
+  }
+  audience
+}
+
+// Whether a server belongs to a service: "shop.vault.azure.net" to "vault.azure.net".
+fn belongs(server: String, names: List[String]) -> Bool {
+  for name in names {
+    if name != "" and (server == name or server.ends_with(".{name}")) {
+      return true
+    }
+  }
+  false
+}

@@ -1,0 +1,125 @@
+/*
+  token: what opens Azure's doors for an hour, or for a day.
+*/
+
+import jsonvalue
+import time
+
+type Token {
+  #[Sensitive]
+  text: String
+
+  // When it ends, in seconds since 1970. 0: nobody said.
+  expires_at: Int = 0
+
+  // When it's better to have a new one, 0 when nobody said.
+  renew_at: Int = 0
+
+  // Seconds it still lives, `none` when nobody said when it ends.
+  fn seconds_left(self) -> Int? {
+    self.expires_at == 0 ? none : self.expires_at - now()
+  }
+
+  fn expired(self) -> Bool {
+    self.expires_at != 0 and self.expires_at <= now()
+  }
+}
+
+fn now() -> Int {
+  time.now().unix()
+}
+
+// What token servers answer. Numbers come as numbers or as text.
+type Answer {
+  #[Sensitive]
+  access_token: String = ""
+  #[Sensitive]
+  refresh_token: String = ""
+  expires_in: Int? = none
+  expires_on: Int? = none
+  refresh_in: Int? = none
+}
+
+// A token lives an hour when nobody says, and two days at most: a number from outside
+// can be anything.
+let USUAL_SECONDS = 3600
+let MOST_SECONDS = 172_800
+
+// The largest token that goes in a request: servers refuse longer headers.
+let LONGEST_TOKEN = 65_536
+
+fn read(body: String, who: String) -> Answer! {
+  let tree = jsonvalue.parse(body) catch _ {
+    return not_a_token(who)
+  }
+  let text = (tree.get("access_token") ?? jsonvalue.string("")).as_string() ?? ""
+  if text == "" {
+    return Unavailable("azure: {who} gave no token")
+  }
+  Answer(
+    text,
+    (tree.get("refresh_token") ?? jsonvalue.string("")).as_string() ?? "",
+    number(tree, "expires_in"),
+    number(tree, "expires_on"),
+    number(tree, "refresh_in")
+  )
+}
+
+fn not_a_token(who: String) -> Error {
+  Unavailable("azure: {who} answered with something that isn't a token")
+}
+
+private fn number(tree: jsonvalue.Value, name: String) -> Int? {
+  let v = match tree.get(name) {
+    some(v) -> v
+    none -> return none
+  }
+  match v.as_int() {
+    some(n) -> n
+    none -> (v.as_string() ?? "").to_int()
+  }
+}
+
+// The token of an answer.
+fn of(a: Answer, who: String) -> Token! {
+  // The seconds are counted from now, the moment on a clock that may not be this one.
+  let left = match a.expires_in {
+    some(n) -> n
+    none -> match a.expires_on {
+      some(moment) -> moment - now()
+      none -> USUAL_SECONDS
+    }
+  }
+  var t = make(a.access_token, left, who)?
+  let soon = a.refresh_in ?? 0
+  if soon > 0 and soon < left {
+    t.renew_at = now() + soon
+  }
+  t
+}
+
+// A token that lives `seconds` from now.
+fn make(text: String, seconds: Int, who: String) -> Token! {
+  check(text, who)?
+  if seconds <= 0 {
+    return Unavailable("azure: {who} gave a token that has already ended")
+  }
+  let lives = seconds > MOST_SECONDS ? MOST_SECONDS : seconds
+  Token(text, now() + lives, lives > 7200 ? now() + lives / 2 : 0)
+}
+
+// A token goes in a header: letters, digits and signs, with no space or line break.
+fn check(text: String, who: String) -> ! {
+  if text == "" {
+    return Unavailable("azure: {who} gave no token")
+  }
+  if text.len() > LONGEST_TOKEN {
+    return Unavailable("azure: {who} gave a token that is too long")
+  }
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b <= 32 or b >= 127 {
+      return Unavailable("azure: {who} gave a token with something strange in it")
+    }
+  }
+}
