@@ -5,6 +5,7 @@
 
 import blobs.blob.{Blob}
 import blobs.choices.{Tier}
+import calls.auth
 import calls.request.{Request}
 import calls.service.{Service}
 import core.ids
@@ -39,15 +40,18 @@ private fn send(s: Service, blobs: List[Blob], all: List[Request]) -> List[Outco
   }
   let boundary = "batch_{ids.new_id()}"
   var parts: List[String] = []
+  var hide = auth.secrets_of(s.how)
   for i, one in all {
     parts.push("--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\nContent-ID: {i}\r\n\r\n")
-    parts.push("{request.as_text(one)?}\r\n")
+    let written = request.as_text(one)
+    hide.append(auth.proofs_in(header_in(written.replace("\r", ""), "authorization")))
+    parts.push("{written}\r\n")
   }
   parts.push("--{boundary}--\r\n")
 
   let ask = s.request(kinds.Post, "/").query("comp", "batch")
   let r = ask.text(parts.join(""), "multipart/mixed; boundary={boundary}").safe_to_repeat().send()
-  read(s, r, blobs)
+  read(s, r, blobs, hide)
 }
 
 /*
@@ -60,7 +64,7 @@ private fn send(s: Service, blobs: List[Blob], all: List[Request]) -> List[Outco
     HTTP/1.1 202 Accepted
     x-ms-request-id: ...
 */
-private fn read(s: Service, r: http.Response, blobs: List[Blob]) -> List[Outcome]! {
+private fn read(s: Service, r: http.Response, blobs: List[Blob], hide: List[String]) -> List[Outcome]! {
   let kind = answers.header(r, "content-type")
   let at = kind.find("boundary=") ?? -1
   if at < 0 {
@@ -81,10 +85,10 @@ private fn read(s: Service, r: http.Response, blobs: List[Blob]) -> List[Outcome
       for name in ["x-ms-error-code", "x-ms-request-id"] {
         answer = answer.with_header(name, header_in(inner[0], name))
       }
-      out[number] = Outcome(blobs[number].name, status < 300 ? none : problems.of("{s.name}: {blobs[number].name}", answer, []))
+      out[number] = Outcome(blobs[number].name, status < 300 ? none : problems.of("{s.name}: {blobs[number].name}", answer, hide))
     } else if status > 299 {
       // One failure for all of it: the batch itself wasn't right.
-      return problems.of(s.name, http.text(inner[1]).status(status), [])
+      return problems.of(s.name, http.text(inner[1]).status(status), hide)
     }
   }
   out

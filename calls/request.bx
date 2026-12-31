@@ -186,8 +186,11 @@ type Request {
     headers = joined(headers, self.extra)
     match self.service.how {
       ByToken(scope) -> self.with_token(scope, headers)
-      ByKey(key) -> self.checked(self.exchange(self.signed(key, headers))?)
-      _ -> self.checked(self.exchange(headers)?)
+      ByKey(key) -> {
+        let all = self.signed(key, headers)
+        self.checked(self.exchange(all)?, all)
+      }
+      _ -> self.checked(self.exchange(headers)?, headers)
     }
   }
 
@@ -217,7 +220,7 @@ type Request {
     all["authorization"] = "Bearer {first.text}"
     let r = self.exchange(all)
     if r.code != 401 {
-      return self.checked(r)
+      return self.checked(r, all)
     }
 
     let said = challenge.read(r, self.service.address, self.service.audience, self.service.servers)
@@ -229,10 +232,10 @@ type Request {
       return e
     }
     if second.text == first.text {
-      return self.checked(r)
+      return self.checked(r, all)
     }
     all["authorization"] = "Bearer {second.text}"
-    self.checked(self.exchange(all)?)
+    self.checked(self.exchange(all)?, all)
   }
 
   private fn exchange(self, headers: Map[String, String]) -> http.Response! {
@@ -255,7 +258,7 @@ type Request {
     let local = self.local()
     let full = signature == "" ? local : "{local}{local.contains("?") ? "&" : "?"}{signature}"
     ask.send(self.method.text(), "{self.service.address}{full}") catch e {
-      return problems.no_answer(self.service.name, e, self.hidden())
+      return problems.no_answer(self.service.name, e, self.hidden(headers))
     }
   }
 
@@ -274,20 +277,22 @@ type Request {
     "{self.path}{q >= 0 ? "&" : "?"}{pairs.join("&")}"
   }
 
-  private fn hidden(self) -> List[String] {
+  // What no message has: a server, or a proxy on the way, can repeat what it was sent.
+  private fn hidden(self, headers: Map[String, String]) -> List[String] {
     var out = self.secrets
     out.append(auth.secrets_of(self.service.how))
+    out.append(auth.proofs_in(headers["authorization"] ?? ""))
     out
   }
 
-  private fn checked(self, r: http.Response) -> http.Response! {
+  private fn checked(self, r: http.Response, headers: Map[String, String]) -> http.Response! {
     if r.code >= 200 and r.code < 300 {
       return r
     }
     if r.code == 304 {
       return Failed("azure: {self.service.name}: it hasn't changed", {"status": "304", "code": UNCHANGED})
     }
-    problems.of(self.service.name, r, self.hidden())
+    problems.of(self.service.name, r, self.hidden(headers))
   }
 
   // What the tracer hears, by OpenTelemetry's names.

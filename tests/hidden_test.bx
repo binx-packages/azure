@@ -1,0 +1,82 @@
+// What proves who calls stays out of every message, also when the server, or a proxy on
+// the way, repeats what it was sent: messages go to logs.
+
+import azure
+import http
+import shared
+import tests.pretend
+
+let TOKEN = "the-very-secret-token"
+let SIGNATURE = "c2VjcmV0c2lnbmF0dXJl"
+
+// Says everything it got, as its reason for refusing.
+fn mirror(s: http.Sent) -> http.Response {
+  var all = s.url
+  for name, value in s.headers {
+    all += " {name}={value}"
+  }
+  http.text('{"error": {"code": "Bad", "message": "you sent ALL"}}'.replace("ALL", all)).status(400)
+}
+
+fn assert_hidden(text: String) {
+  assert(text.contains("[hidden]"), text)
+  for secret in [TOKEN, SIGNATURE] {
+    assert(not text.contains(secret), text)
+  }
+}
+
+fn test_a_server_that_repeats_the_token() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(mirror)
+  let s = azure.session_with_token(TOKEN, pretend.quick())
+  assert_hidden(pretend.failure(s.service(azure.ResourceManager)?.request(azure.Get, "/a").send()))
+  assert_hidden(pretend.failure(s.service(azure.ResourceManager)?.request(azure.Post, "/a").attempt()))
+  assert_hidden(pretend.failure(s.vault("montreal-shop")?.get("database")))
+  assert_hidden(pretend.failure(s.storage("montrealshop")?.blobs().container("menus")?.blob("a")?.text()))
+}
+
+fn test_who_hears_about_calls_doesnt_hear_the_token() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(mirror)
+  let heard: shared.Table[String, String] = shared.table()
+  let s = azure.session_with_token(TOKEN, pretend.quick())?.traced(fn(_names) => "span", fn(span, names) {
+    heard.put(span, names.join(" "))
+  })
+  let _ = pretend.failure(s.service(azure.ResourceManager)?.request(azure.Get, "/a").send())
+  assert_hidden(heard.get("span") ?? "")
+}
+
+// A signature with the account's key is good for some minutes, and the one in an address
+// for as long as it says.
+fn test_a_server_that_repeats_a_signature() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(mirror)
+  let c = azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())?.blobs().container("menus")
+  let said = pretend.failure(c.blob("a")?.text())
+  assert_hidden(said)
+  let sent = pretend.header(http.sent()[http.sent().len() - 1], "authorization")
+  assert(sent.starts_with("SharedKey montrealshop:"), sent)
+  assert(not said.contains(sent.replace("SharedKey montrealshop:", "")), said)
+
+  let b = azure.blob_at("https://montrealshop.blob.core.windows.net/menus/a?sv=2025-11-05&sp=r&sig={SIGNATURE}", pretend.quick())
+  assert_hidden(pretend.failure(b.text()))
+}
+
+// Each part of a batch has a signature of its own, and its own answer.
+fn test_a_batch_that_repeats_them() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) {
+    let from = s.body.lower().find("authorization: ") ?? 0
+    let line = s.body.slice(from, s.body.find("\r\n", from) ?? s.body.len())
+    let answer = "--b\r\nContent-ID: 0\r\n\r\nHTTP/1.1 400 Bad\r\n\r\n<Error><Code>Bad</Code><Message>{line}</Message></Error>\r\n--b--\r\n"
+    http.text(answer).status(202).with_header("content-type", "multipart/mixed; boundary=b")
+  })
+  for storage in [azure.session_with_token(TOKEN, pretend.quick())?.storage("montrealshop")?, azure.storage_with_key("montrealshop", pretend.KEY, pretend.quick())?] {
+    let blobs = storage.blobs()
+    let got = blobs.delete_all([blobs.container("menus")?.blob("a")?])
+    match got[0].failure {
+      some(e) -> assert_hidden(e.message)
+      none -> panic("it didn't work")
+    }
+  }
+}

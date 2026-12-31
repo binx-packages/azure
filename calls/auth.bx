@@ -52,6 +52,14 @@ fn secrets_of(how: How) -> List[String] {
   out
 }
 
+// The token of "Bearer ...", or the signature of "SharedKey montrealshop:...", which is
+// good for some minutes.
+fn proofs_in(header: String) -> List[String] {
+  let word = header.slice((header.find_last(" ") ?? -1) + 1, header.len())
+  let signature = header.starts_with("SharedKey ") ? word.slice((word.find(":") ?? -1) + 1, word.len()) : ""
+  [word, signature]
+}
+
 // The headers that sign a request with a key.
 fn signed(k: StorageKey, going: Going) -> Map[String, String] {
   var g = going
